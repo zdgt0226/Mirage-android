@@ -160,6 +160,18 @@ pub fn builder_backoff(failures: u32) -> Duration {
     Duration::from_millis(fastrand::u64(jitter_min..=jitter_max))
 }
 
+/// 连续建连失败日志限频 (对齐上游 v0.16.1):
+/// 第 1 次 ERROR, 2 的幂次 (2/4/8/16...) WARN, 其余 DEBUG。
+pub(crate) fn failure_log_level(consecutive_failures: u32) -> tracing::Level {
+    if consecutive_failures <= 1 {
+        tracing::Level::ERROR
+    } else if consecutive_failures.is_power_of_two() {
+        tracing::Level::WARN
+    } else {
+        tracing::Level::DEBUG
+    }
+}
+
 #[derive(Debug)]
 pub struct PoolStats {
     pub latency_samples: VecDeque<u64>,
@@ -167,6 +179,7 @@ pub struct PoolStats {
     pub consecutive_auth_failures: u32,
     pub auth_tracker: AuthPauseTracker,
     pub last_sample_time: Option<Instant>,
+    pub last_failure_time: Option<Instant>,
 }
 
 impl Default for PoolStats {
@@ -183,6 +196,7 @@ impl PoolStats {
             consecutive_auth_failures: 0,
             auth_tracker: AuthPauseTracker::new(),
             last_sample_time: None,
+            last_failure_time: None,
         }
     }
 
@@ -192,6 +206,7 @@ impl PoolStats {
         }
         self.latency_samples.push_back(ms);
         self.last_sample_time = Some(Instant::now());
+        self.last_failure_time = None;
         self.consecutive_failures = 0;
         let unpaused = self.auth_tracker.record_success();
         self.consecutive_auth_failures = self.auth_tracker.consecutive_auth_failures;
@@ -204,6 +219,7 @@ impl PoolStats {
 
     pub fn record_failure_typed(&mut self, is_auth: bool) -> bool {
         self.consecutive_failures += 1;
+        self.last_failure_time = Some(Instant::now());
         let just_paused = if is_auth {
             self.auth_tracker.record_auth_failure(Instant::now())
         } else {
@@ -515,6 +531,59 @@ mod feedback_tests {
         assert_eq!(tracker.consecutive_auth_failures, 1);
         assert!(!tracker.is_paused(t0));
     }
+
+    #[test]
+    fn test_failure_log_level() {
+        use tracing::Level;
+        // 第 1 次失败: ERROR
+        assert_eq!(failure_log_level(1), Level::ERROR);
+        // 2 的幂次: WARN
+        for n in [2u32, 4, 8, 16] {
+            assert_eq!(failure_log_level(n), Level::WARN, "n={n} 应为 WARN");
+        }
+        // 其余: DEBUG
+        for n in [3u32, 5, 6, 7, 9] {
+            assert_eq!(failure_log_level(n), Level::DEBUG, "n={n} 应为 DEBUG");
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_wakes_builder_quickly() {
+        // 绑定临时端口后立即释放: builder 建连必被拒, 触发失败退避
+        let port = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind ephemeral port");
+            listener.local_addr().expect("local addr").port()
+        };
+        let cfg = Arc::new(PoolConfig {
+            server_host: "127.0.0.1".to_string(),
+            server_port: port,
+            password: "test".to_string(),
+            camouflage_host: "example.com".to_string(),
+            pool_size: 4,
+            underlying: None,
+            pfs: false,
+        });
+        let bs = Arc::new(BrutalState {
+            configured_rate: None,
+            current_rate: Arc::new(AtomicU64::new(0)),
+            base_rtt: None,
+            active_fds: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        });
+        let pool = WarmPool::new(cfg, bs);
+
+        // 稍等让 builder 进入失败退避 (拒连 → consecutive_failures > 0 → 退避等待)
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        let start = Instant::now();
+        pool.shutdown();
+        assert!(pool.shutdown.load(Ordering::Relaxed), "shutdown 标志应置位");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "shutdown 应在 <1s 内返回 (builder 由 builder_shutdown_notify 唤醒)"
+        );
+    }
 }
 
 use std::time::Duration;
@@ -701,13 +770,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub struct WarmPool {
     queue: Arc<Mutex<VecDeque<Tunnel>>>, // 空闲可用的隧道队列
     notify: Arc<Notify>,                 // 阻塞唤醒器（当没有连接时挂起请求）
-    pub stats: Arc<RwLock<PoolStats>>,   // 连接池的延迟统计和健康检查
-    pub brutal_state: Arc<BrutalState>,  // 该连接池绑定的拥塞控制状态
-    metrics: Arc<PoolMetrics>,           // 反馈式弹性算法的运行时指标
-    target_size: Arc<AtomicUsize>,       // 动态目标容量 (支持热重载)
-    max_size: Arc<AtomicUsize>,          // 动态最大容量 (支持热重载)
-    cfg: Arc<PoolConfig>,                // 节点配置 (支持饥饿时 On-Demand 即时并发拨号)
-    pub shutdown: Arc<AtomicBool>,       // 安全关闭标志 (节点切换/引擎替换时终止后台协程与建连)
+    /// 需求唤醒器: get()/purge_idle() 发现池空时唤醒 builder 的退避等待 (需求驱动)
+    demand_notify: Arc<Notify>,
+    /// 快速停机唤醒器: shutdown() 时唤醒 builder 的退避/阶梯等待 (无需等退避期满)
+    builder_shutdown_notify: Arc<Notify>,
+    /// 任务完成唤醒器: builder 子任务退出时唤醒单连接试探等待 (失败期只允许一条在途)。
+    /// 仅在 new() 中克隆给 builder 子任务, 字段本身不经 self 读取。
+    #[allow(dead_code)]
+    task_done_notify: Arc<Notify>,
+    pub stats: Arc<RwLock<PoolStats>>, // 连接池的延迟统计和健康检查
+    pub brutal_state: Arc<BrutalState>, // 该连接池绑定的拥塞控制状态
+    metrics: Arc<PoolMetrics>,         // 反馈式弹性算法的运行时指标
+    target_size: Arc<AtomicUsize>,     // 动态目标容量 (支持热重载)
+    max_size: Arc<AtomicUsize>,        // 动态最大容量 (支持热重载)
+    cfg: Arc<PoolConfig>,              // 节点配置 (支持饥饿时 On-Demand 即时并发拨号)
+    pub shutdown: Arc<AtomicBool>,     // 安全关闭标志 (节点切换/引擎替换时终止后台协程与建连)
     /// On-Demand 并发拨号限流信号量: 防止瞬时突发 (如 20 张图片) 同时发起 20 条 TLS
     /// 握手 (thundering herd)。上限取 clamp(pool_size, 4, 16), 兼顾图片秒开与平滑。
     on_demand_sem: Arc<tokio::sync::Semaphore>,
@@ -718,6 +795,9 @@ impl WarmPool {
         let initial_size = cfg.pool_size.max(1);
         let queue = Arc::new(Mutex::new(VecDeque::with_capacity(initial_size)));
         let notify = Arc::new(Notify::new());
+        let demand_notify = Arc::new(Notify::new());
+        let builder_shutdown_notify = Arc::new(Notify::new());
+        let task_done_notify = Arc::new(Notify::new());
         let stats = Arc::new(RwLock::new(PoolStats::new()));
         let metrics = Arc::new(PoolMetrics::new());
         let target_size = Arc::new(AtomicUsize::new(initial_size));
@@ -731,6 +811,9 @@ impl WarmPool {
         let pool = Self {
             queue: queue.clone(),
             notify: notify.clone(),
+            demand_notify: demand_notify.clone(),
+            builder_shutdown_notify: builder_shutdown_notify.clone(),
+            task_done_notify: task_done_notify.clone(),
             stats: stats.clone(),
             brutal_state: brutal_state.clone(),
             metrics: metrics.clone(),
@@ -845,6 +928,9 @@ impl WarmPool {
         let stats_builder = stats.clone();
         let brutal_state_builder = brutal_state.clone();
         let shutdown_builder = shutdown.clone();
+        let demand_builder = demand_notify.clone();
+        let builder_shutdown_builder = builder_shutdown_notify.clone();
+        let task_done_builder = task_done_notify.clone();
 
         tokio::spawn(async move {
             info!("WarmPool (Elastic) initialized. Capacity: {}", initial_size);
@@ -866,7 +952,14 @@ impl WarmPool {
                     paused
                 };
                 if is_paused {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    // 等待前检查: 防丢失唤醒 (shutdown 先置标志再 notify)
+                    if shutdown_builder.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = builder_shutdown_builder.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
                     continue;
                 }
 
@@ -879,19 +972,77 @@ impl WarmPool {
                 if current_idle + current_in_flight >= current_target
                     || current_idle + current_in_flight >= current_max
                 {
-                    // 等待消费者拿走连接，或者Manager提升目标值
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    // 等待消费者拿走连接，或者Manager提升目标值；
+                    // 需求唤醒: get()/purge_idle() 池空时可立即唤醒补货
+                    if shutdown_builder.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = builder_shutdown_builder.notified() => break,
+                        _ = demand_builder.notified() => {},
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
                     continue;
                 }
 
                 // 失败自适应退避: 若近期发生网络中断或握手连续失败，主循环主动退避，防止高频空转耗尽 FD 与 CPU
-                let failures = stats_builder
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .consecutive_failures;
+                let (failures, last_failure_time) = {
+                    let stats = stats_builder.read().unwrap_or_else(|e| e.into_inner());
+                    (stats.consecutive_failures, stats.last_failure_time)
+                };
                 if failures > 0 {
+                    if current_in_flight > 0 {
+                        // 只允许单连接试探: 先注册 waiter (enable) 再复核标志与在途计数,
+                        // 彻底消除「读取 in_flight>0 后任务即结束并 notify_waiters」的丢失唤醒死锁。
+                        let shutdown_fut = builder_shutdown_builder.notified();
+                        let done_fut = task_done_builder.notified();
+                        tokio::pin!(shutdown_fut);
+                        tokio::pin!(done_fut);
+                        shutdown_fut.as_mut().enable();
+                        done_fut.as_mut().enable();
+                        if shutdown_builder.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if in_flight_clone.load(Ordering::SeqCst) == 0 {
+                            continue;
+                        }
+                        tokio::select! {
+                            _ = &mut shutdown_fut => break,
+                            _ = &mut done_fut => {}
+                        }
+                        continue;
+                    }
                     let backoff = builder_backoff(failures);
-                    tokio::time::sleep(backoff).await;
+                    let mut woken_by_demand = false;
+                    tokio::select! {
+                        _ = builder_shutdown_builder.notified() => break,
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = demand_builder.notified() => { woken_by_demand = true; }
+                    }
+                    // 醒来后检查: 防丢失唤醒
+                    if shutdown_builder.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // 被需求唤醒但距上次失败不足 2s: 补足至 min_interval (以 backoff 为上限),
+                    // 避免需求风暴反复捶打已失败的上游
+                    if woken_by_demand {
+                        if let Some(fail_time) = last_failure_time {
+                            let min_interval = Duration::from_secs(2);
+                            let elapsed = fail_time.elapsed();
+                            if elapsed < min_interval {
+                                let capped = (min_interval - elapsed).min(backoff);
+                                if !capped.is_zero() {
+                                    tokio::select! {
+                                        _ = builder_shutdown_builder.notified() => break,
+                                        _ = tokio::time::sleep(capped) => {}
+                                    }
+                                    if shutdown_builder.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // 突发并发补货 (Burst Refill):
@@ -906,7 +1057,10 @@ impl WarmPool {
                 } else {
                     let now = Instant::now();
                     if next_build_at > now {
-                        tokio::time::sleep_until(next_build_at).await;
+                        tokio::select! {
+                            _ = builder_shutdown_builder.notified() => break,
+                            _ = tokio::time::sleep_until(next_build_at) => {}
+                        }
                     }
                     next_build_at =
                         Instant::now() + Duration::from_millis(150 + fastrand::u64(0..=150));
@@ -921,12 +1075,14 @@ impl WarmPool {
                     let stats_task = stats_builder.clone();
                     let brutal_state_builder = brutal_state_builder.clone();
                     let shutdown_task = shutdown_builder.clone();
+                    let task_done_task = task_done_builder.clone();
 
                     in_flight_clone.fetch_add(1, Ordering::Relaxed);
 
                     tokio::spawn(async move {
                         if shutdown_task.load(Ordering::Relaxed) {
-                            in_flight_task.fetch_sub(1, Ordering::Relaxed);
+                            in_flight_task.fetch_sub(1, Ordering::SeqCst);
+                            task_done_task.notify_waiters();
                             return;
                         }
                         let start = Instant::now();
@@ -944,27 +1100,43 @@ impl WarmPool {
                                 }
 
                                 if shutdown_task.load(Ordering::Relaxed) {
-                                    in_flight_task.fetch_sub(1, Ordering::Relaxed);
+                                    in_flight_task.fetch_sub(1, Ordering::SeqCst);
+                                    task_done_task.notify_waiters();
                                     return;
                                 }
                                 q_task.lock().await.push_back(tunnel);
                                 n_task.notify_one();
-                                in_flight_task.fetch_sub(1, Ordering::Relaxed);
+                                in_flight_task.fetch_sub(1, Ordering::SeqCst);
+                                task_done_task.notify_waiters();
                                 tracing::trace!("WarmPool: 预热连接就绪 ({}ms)", elapsed);
                             }
                             Err(e) => {
                                 let is_auth = e.downcast_ref::<AuthFailure>().is_some();
-                                let just_paused = stats_task
-                                    .write()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .record_failure_typed(is_auth);
+                                let (just_paused, failures) = {
+                                    let mut stats =
+                                        stats_task.write().unwrap_or_else(|e| e.into_inner());
+                                    let just_paused = stats.record_failure_typed(is_auth);
+                                    (just_paused, stats.consecutive_failures)
+                                };
                                 if just_paused {
                                     tracing::warn!(
                                         "WarmPool: 连续认证失败达到 5 次, 暂停后台预热 5 分钟 (等待 purge_idle 或超时恢复)"
                                     );
                                 }
-                                in_flight_task.fetch_sub(1, Ordering::Relaxed);
-                                error!("WarmPool: 上游连接失败: {:?}", e);
+                                in_flight_task.fetch_sub(1, Ordering::SeqCst);
+                                // 失败日志限频 (对齐上游 v0.16.1): 2 的幂次才打一条, 避免连续失败刷屏
+                                match failure_log_level(failures) {
+                                    tracing::Level::ERROR => {
+                                        error!("WarmPool: 上游连接失败: {:?}", e)
+                                    }
+                                    tracing::Level::WARN => {
+                                        tracing::warn!("WarmPool: 上游连接失败: {:?}", e)
+                                    }
+                                    _ => {
+                                        debug!("WarmPool: 上游连接失败: {:?}", e)
+                                    }
+                                }
+                                task_done_task.notify_waiters();
                             }
                         }
                     });
@@ -986,6 +1158,8 @@ impl WarmPool {
             tracing::info!("WarmPool: 已安全终止后台建连并清空 {n} 条预热连接");
         }
         self.notify.notify_waiters();
+        // 快速停机: 唤醒 builder 的退避/阶梯/试探等待 (无需等退避期满)
+        self.builder_shutdown_notify.notify_waiters();
     }
 
     /// 移动端网络切换或亮屏唤醒时，立即清空空闲队列中的所有旧连接，
@@ -1003,6 +1177,8 @@ impl WarmPool {
             self.notify.notify_waiters();
             tracing::info!("WarmPool: 已冲刷 {n} 条空闲预热连接 (网络切换/自愈)");
         }
+        // 需求唤醒: 池已清空, builder 可立即恢复补货 (唤醒退避/需求等待)
+        self.demand_notify.notify_one();
     }
 
     /// 查询当前是否处于认证失败暂停状态
@@ -1375,6 +1551,8 @@ impl WarmPool {
         if let Some(tunnel) = self.pop_valid_tunnel().await {
             return Ok(tunnel);
         }
+        // 池空: 立即通知 builder 需求 (唤醒其退避等待), 尽快开始补货
+        self.demand_notify.notify_one();
 
         // 路径 2: 预热池耗尽 → 即时并行拨号 (信号量限流) + 与后台补货竞争
         //

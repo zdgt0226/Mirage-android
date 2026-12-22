@@ -34,8 +34,9 @@ use crate::tun::TunStack;
 const UDP_IDLE: Duration = Duration::from_secs(60);
 /// 首下行超时 (对齐上游 FIRST_DOWNLINK_TIMEOUT)。
 const FIRST_DOWNLINK_TIMEOUT: Duration = Duration::from_secs(8);
-/// 并发 UDP 流上限 (每流一条隧道, 别抽干 WarmPool; 超限丢新流 → 客户端 QUIC 回落 TCP)。
-const MAX_FLOWS: usize = 128;
+/// 并发 UDP 流上限 (每流一条隧道, 别抽干 WarmPool; 超限回送 ICMP Port Unreachable
+/// → 客户端 QUIC 快速回落 TCP, 不再静默丢包黑洞)。
+const MAX_FLOWS: usize = 512;
 static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 人类可读字节数 (日志用)。
@@ -85,6 +86,25 @@ impl UdpEngine {
         payload: &[u8],
         raw_pkt: &[u8],
     ) {
+        let key = FlowKey {
+            src: src.ip(),
+            src_port: src.port(),
+            dst: dst.ip(),
+            dst_port: dst.port(),
+        };
+
+        // 已有流 O(1) 快路径: 短锁查表, 命中即克隆 tx 并**立即释放锁**后直接投递,
+        // 免除每包重跑 fake_ip_reverse + should_block + should_direct (规则决策只在新流首包做)。
+        let fast_tx = {
+            let map = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&key).map(|f| f.tx.clone())
+        };
+        if let Some(tx) = fast_tx {
+            let _ = tx.try_send((src, dst, payload.to_vec()));
+            return;
+        }
+
+        // 新流首包: 锁外执行规则判定。
         let fake_domain = self.engine.fake_ip_reverse(&dst.ip());
 
         // 规则拦截 (Block / Reject): 立即回送 ICMP Port Unreachable 并丢弃
@@ -109,33 +129,40 @@ impl UdpEngine {
             }
         }
 
-        let key = FlowKey {
-            src: src.ip(),
-            src_port: src.port(),
-            dst: dst.ip(),
-            dst_port: dst.port(),
-        };
+        // 放行 → 重新加锁建流: 二次检查 (并发首包可能已建则复用), 未建则新建。
         let mut map = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-        GLOBAL_FLOW_COUNT.store(map.len(), std::sync::atomic::Ordering::Relaxed);
-        let flow = match map.get(&key) {
-            Some(f) => f.clone(),
+        // 流数到上限且确为新流: 先显式释放锁, 再回送 ICMP Port Unreachable 通知客户端
+        // 立即回落 TCP (取代静默丢包黑洞; 持锁跨 write_raw 会拉长临界区, 故先 drop)。
+        if map.get(&key).is_none() && map.len() >= MAX_FLOWS {
+            drop(map);
+            debug!(
+                "[TUN-UDP] 流数到上限 {}, 回送 ICMP Port Unreachable 触发快速回落 TCP",
+                MAX_FLOWS
+            );
+            if let Some(icmp) = build_icmp_port_unreachable(raw_pkt) {
+                stack.write_raw(&icmp);
+            }
+            return;
+        }
+        let tx = match map.get(&key) {
+            Some(f) => f.tx.clone(),
             None => {
-                if map.len() >= MAX_FLOWS {
-                    debug!("[TUN-UDP] 流数到上限 {}, 丢新流", MAX_FLOWS);
-                    return;
-                }
+                // 上限已在上方同锁内检查过, 此处可安全建流。
                 let (tx, rx) = tokio::sync::mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(256);
-                let flow = Arc::new(UdpFlow { tx });
-                map.insert(key, flow.clone());
+                let flow = Arc::new(UdpFlow { tx: tx.clone() });
+                map.insert(key, flow);
+                GLOBAL_FLOW_COUNT.store(map.len(), std::sync::atomic::Ordering::Relaxed);
                 let stack = Arc::clone(&stack);
                 let eng = Arc::clone(&self.engine);
                 tokio::spawn(async move {
                     udp_flow_relay(stack, eng, key, rx).await;
                 });
-                flow
+                tx
             }
         };
-        let _ = flow.tx.try_send((src, dst, payload.to_vec()));
+        // 锁外投递, 避免持锁跨 try_send。
+        drop(map);
+        let _ = tx.try_send((src, dst, payload.to_vec()));
     }
 
     /// 释放流并同步更新计数 (RAII 自动清理，杜绝 FD / 内存泄露)
@@ -894,6 +921,26 @@ mod tests {
         assert_eq!(&pkt[22..24], &[153, 93], "UDP 目的端口 (39261)");
     }
 
+    #[test]
+    fn test_max_flows_raised_and_icmp_unreachable_generated() {
+        // 上限提升: 长时间使用后国内 QUIC 不再轻易占满槽位
+        assert_eq!(MAX_FLOWS, 512, "并发 UDP 流上限应为 512");
+        // 满流回送 ICMP Port Unreachable: 必须生成合法 IPv4 ICMP Type 3 Code 3
+        let pkt = dns_query_pkt();
+        let icmp = build_icmp_port_unreachable(&pkt).expect("应能生成 ICMP Port Unreachable");
+        assert!(
+            icmp.len() >= 56,
+            "ICMP 包长度应 >= 56 (20 IP + 8 ICMP + 20 原 IP 头 + 8 原负载)"
+        );
+        assert_eq!(icmp[0] >> 4, 4, "外层应为 IPv4");
+        assert_eq!(icmp[9], 1, "外层协议号应为 ICMP (1)");
+        assert_eq!(icmp[20], 3, "ICMP Type 应为 3 (Destination Unreachable)");
+        assert_eq!(icmp[21], 3, "ICMP Code 应为 3 (Port Unreachable)");
+        // 地址反转: 外层源 = 原目的, 外层目的 = 原源
+        assert_eq!(&icmp[12..16], &[198, 18, 0, 1]);
+        assert_eq!(&icmp[16..20], &[10, 99, 0, 2]);
+    }
+
     #[tokio::test]
     async fn test_udp_abort_cancels_relay() {
         let (cid, _up, _down, abort) =
@@ -1015,6 +1062,14 @@ async fn udp_flow_direct(
     });
     let sock_rc = std::sync::Arc::new(sock);
 
+    // 双向共享活跃时间戳: 只要任一方向仍有收发, 另一方向的空闲超时就不拆整条流;
+    // 两方向都静默满 UDP_IDLE 才判空闲超时 (修复 tokio::join! 下空闲方向最长挂
+    // UDP_IDLE×2 才释放流表槽位与 UDP fd 的问题)。
+    let started = std::time::Instant::now();
+    let last_active_ms = Arc::new(AtomicU64::new(0));
+    let last_active_ms_dn = Arc::clone(&last_active_ms);
+    let last_active_ms_up = Arc::clone(&last_active_ms);
+
     // 下行: 客户端 → 目标
     let dn_sock = sock_rc.clone();
     let dn_dst = dst;
@@ -1024,11 +1079,21 @@ async fn udp_flow_direct(
         loop {
             let (_, _dst, payload) = match tokio::time::timeout(UDP_IDLE, rx.recv()).await {
                 Ok(Some(v)) => v,
-                _ => break,
+                Ok(None) => break, // channel 关闭 (流已被回收)
+                Err(_) => {
+                    // 空闲超时: 另一方向仍活跃则继续等待, 共享空闲到期才拆流。
+                    let idle_ms = (started.elapsed().as_millis() as u64)
+                        .saturating_sub(last_active_ms_dn.load(Ordering::Relaxed));
+                    if idle_ms < UDP_IDLE.as_millis() as u64 {
+                        continue;
+                    }
+                    break;
+                }
             };
             if dn_sock.send_to(&payload, dn_dst).await.is_err() {
                 break;
             }
+            last_active_ms_dn.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             let plen = payload.len() as u64;
             n_sent += plen;
             up_atomic.fetch_add(plen, Ordering::Relaxed);
@@ -1049,8 +1114,18 @@ async fn udp_flow_direct(
             let (n, _from) = match tokio::time::timeout(UDP_IDLE, up_sock.recv_from(&mut buf)).await
             {
                 Ok(Ok(v)) => v,
-                _ => break,
+                Ok(Err(_)) => break, // socket 错误
+                Err(_) => {
+                    // 空闲超时: 另一方向仍活跃则继续等待, 共享空闲到期才拆流。
+                    let idle_ms = (started.elapsed().as_millis() as u64)
+                        .saturating_sub(last_active_ms_up.load(Ordering::Relaxed));
+                    if idle_ms < UDP_IDLE.as_millis() as u64 {
+                        continue;
+                    }
+                    break;
+                }
             };
+            last_active_ms_up.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             // 回程: src = 原目标 (key.dst), dst = 客户端 (key.src)
             if let Some(pkt) = build_reply_ip_public(up_dst, up_client, &buf[..n]) {
                 stack.write_raw(&pkt);
@@ -1063,14 +1138,16 @@ async fn udp_flow_direct(
         n_recv
     };
 
+    // 任一方向结束 (共享空闲超时 / channel 关闭 / socket 错误) 即刻退出整个流并触发
+    // FlowGuard::drop 释放流表槽位与 UDP fd, 不再等另一方向再挂一个 UDP_IDLE;
+    // 统计值直接读共享原子计数, 不依赖已析构的方向局部计数。
     let (sent, recv, close_reason) = tokio::select! {
         _ = conn_abort.notified() => {
             tracing::info!("[TUN-UDP/direct] 直连流 #{} 被主动切断", cid);
             (conn_up.load(Ordering::Relaxed), conn_down.load(Ordering::Relaxed), "Aborted")
         }
-        (s, r) = async { tokio::join!(dn, up) } => {
-            (s, r, "Closed")
-        }
+        _ = dn => (conn_up.load(Ordering::Relaxed), conn_down.load(Ordering::Relaxed), "Closed"),
+        _ = up => (conn_up.load(Ordering::Relaxed), conn_down.load(Ordering::Relaxed), "Closed"),
     };
     crate::monitor::record_conn_close(cid, sent, recv, close_reason);
     debug!(

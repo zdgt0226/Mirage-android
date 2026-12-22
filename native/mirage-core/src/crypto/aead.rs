@@ -29,6 +29,15 @@ pub const MAX_RECORD_SIZE: usize = 16384;
 pub const SESSION_INFO_V2: &[u8] = b"mirage-session-v2";
 pub const SESSION_INFO_V2_PFS: &[u8] = b"mirage-session-v2-pfs";
 
+/// inner content type: 服务端经 AEAD 认证的"目标不可达"通知 (与 close_notify 同级的控制帧)。
+pub const INNER_TYPE_TARGET_UNREACHABLE: u8 = 0x18;
+
+/// target_unreachable reason 码 (与上游 v0.15.6+ 逐字节一致)。
+pub const TARGET_UNREACHABLE_CONNECT_FAILED: u8 = 0x01;
+pub const TARGET_UNREACHABLE_EGRESS_BLOCKED: u8 = 0x02;
+pub const TARGET_UNREACHABLE_ROUTING_REJECT: u8 = 0x03;
+pub const TARGET_UNREACHABLE_UPSTREAM_FAILED: u8 = 0x04;
+
 /// 生成会话主密钥 (Session Master Key)。
 /// v0.15 断代: 废弃旧的 "pyrealiy-session" 协议常量，salt 改为 client_random || server_random (64 字节)，
 /// 引入双向新鲜度保证，彻底阻断重放与密钥流复用漏洞。
@@ -225,11 +234,12 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
         Ok(())
     }
 
-    /// 发送 TLS 1.3 close_notify 警告，优雅关闭连接
-    pub async fn send_close_notify(&mut self) -> Result<()> {
+    /// 发送一条 AEAD 认证的控制记录 (2 字节 body + inner content type), close_notify /
+    /// target_unreachable 共用的封帧+加密+flush 路径。
+    async fn send_control_record(&mut self, body: [u8; 2], inner_type: u8) -> Result<()> {
         self.buffer.clear();
-        self.buffer.extend_from_slice(b"\x01\x00"); // Alert: warning(1), close_notify(0)
-        self.buffer.push(0x15); // inner content type = alert (21)
+        self.buffer.extend_from_slice(&body);
+        self.buffer.push(inner_type); // inner content type
 
         // nonce 用尽守卫 (与 send_data 一致): (key,nonce) 复用会毁 AEAD 安全。2^64 帧物理不可达,
         // 仅一致性 —— 关闭帧也不例外。
@@ -251,11 +261,73 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
         self.writer.flush().await?;
         Ok(())
     }
+
+    /// 发送 TLS 1.3 close_notify 警告，优雅关闭连接
+    pub async fn send_close_notify(&mut self) -> Result<()> {
+        self.send_control_record([0x01, 0x00], 0x15).await // Alert: warning(1), close_notify(0)
+    }
+
+    /// 发送经 AEAD 认证的"目标不可达"记录 (与 close_notify 逐字节同长, 仅密文不同), 告诉客户端
+    /// 连接失败源于目标或出站策略, 而非本服务端节点故障。
+    pub async fn send_target_unreachable(&mut self, reason: u8) -> Result<()> {
+        self.send_control_record([reason, 0x00], INNER_TYPE_TARGET_UNREACHABLE)
+            .await
+    }
+
+    /// 不发 close_notify, 直接关闭底层传输的写方向 (TCP 为 FIN): 告诉对端"本端异常结束写",
+    /// 对端读到裸 EOF 即判截断 (服务端据此对上游 RST, 而非把残缺上行当完整结束)。
+    pub async fn shutdown_transport(&mut self) -> Result<()> {
+        self.writer.shutdown().await?; // BufWriter::shutdown 先刷残留再关内层
+        Ok(())
+    }
 }
 
 // ============================================================================
 // CryptoReader (接收端)
 // ============================================================================
+
+/// 对端发来经 AEAD 认证的 close_notify (inner type 0x15) —— 唯一能证明"对端是主动、完整地结束写"
+/// 的信号。EOF / RST / 解密失败都可能是路径注入的截断, 调用方须用 [`is_close_notify`] 区分。
+/// Display 文案沿用旧字符串 (含 "close_notify"), 兼容按文案匹配的旧调用方与日志。
+#[derive(Debug)]
+pub struct PeerCloseNotify;
+
+impl std::fmt::Display for PeerCloseNotify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("peer sent TLS alert (close_notify)")
+    }
+}
+
+impl std::error::Error for PeerCloseNotify {}
+
+/// `recv_data*` 的错误是否为认证过的 close_notify (见 [`PeerCloseNotify`])。
+pub fn is_close_notify(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<PeerCloseNotify>().is_some()
+}
+
+/// 对端发来经 AEAD 认证的"目标不可达"记录 (inner type 0x18) —— 服务端连接最终目标失败时的通知。
+/// 客户端收到此错误即可区分"目标不可达"与"代理节点不可达", 避免因目标故障而误罚节点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerTargetUnreachable {
+    pub reason: u8,
+}
+
+impl std::fmt::Display for PeerTargetUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "peer reported target unreachable (reason={:#04x})",
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for PeerTargetUnreachable {}
+
+/// `recv_data*` 的错误是否为认证过的"目标不可达"通知。若为是, 返回 reason 码。
+pub fn target_unreachable_reason(e: &anyhow::Error) -> Option<u8> {
+    e.downcast_ref::<PeerTargetUnreachable>().map(|u| u.reason)
+}
 
 pub struct CryptoReader<R> {
     reader: R,
@@ -396,9 +468,10 @@ impl<R: AsyncRead + Unpin> CryptoReader<R> {
     /// 返回 content 长度 (0x17); 0x15=close_notify / 其它=非法, 均报错。**逐字节等价于旧 recv_data**。
     /// 布局: `[content...][inner_type=0x17][zero padding...]` —— 剥尾零停在 0x17, content 自身尾零在其前不误剥。
     fn process_plaintext(is_initiator: bool, pt: &[u8]) -> Result<usize> {
-        match Self::process_plaintext_mobile(is_initiator, pt)? {
+        match Self::process_plaintext_inner(is_initiator, pt, false)? {
             Some(n) => Ok(n),
-            None => Err(anyhow!("peer sent TLS alert (close_notify)")),
+            // close_notify_is_eof=false 时 None 不可达 (0x15 已报错), 防御性兜底。
+            None => Err(anyhow::Error::new(PeerCloseNotify)),
         }
     }
 
@@ -406,6 +479,19 @@ impl<R: AsyncRead + Unpin> CryptoReader<R> {
     /// 供 [`recv_data_to`] 区分"对端正常关闭"与真错误; 并在成功解密后打隧道活跃标记 (移动端网络
     /// 健康检测用, 见 crate::monitor::mark_tunnel_active)。
     fn process_plaintext_mobile(is_initiator: bool, pt: &[u8]) -> Result<Option<usize>> {
+        Self::process_plaintext_inner(is_initiator, pt, true)
+    }
+
+    /// 两种明文处理的共用实现。`close_notify_is_eof`: true (mobile 路径) 时 0x15 返回
+    /// `Ok(None)` 供调用方区分正常关闭; false (普通 recv) 时 0x15 返回类型化的
+    /// [`PeerCloseNotify`] 错误, 调用方用 [`is_close_notify`] 判定。
+    /// 0x18 = 服务端"目标不可达"通知 (v0.15.6+), 返回类型化的 [`PeerTargetUnreachable`],
+    /// reason 取 content 首字节 (缺省 CONNECT_FAILED)。
+    fn process_plaintext_inner(
+        is_initiator: bool,
+        pt: &[u8],
+        close_notify_is_eof: bool,
+    ) -> Result<Option<usize>> {
         if pt.is_empty() {
             return Err(anyhow!("empty plaintext received"));
         }
@@ -433,7 +519,18 @@ impl<R: AsyncRead + Unpin> CryptoReader<R> {
         if inner_type == 0x17 {
             Ok(Some(content_len))
         } else if inner_type == 0x15 {
-            Ok(None)
+            if close_notify_is_eof {
+                Ok(None)
+            } else {
+                Err(anyhow::Error::new(PeerCloseNotify))
+            }
+        } else if inner_type == INNER_TYPE_TARGET_UNREACHABLE {
+            let reason = if content_len >= 1 {
+                pt[0]
+            } else {
+                TARGET_UNREACHABLE_CONNECT_FAILED
+            };
+            Err(anyhow::Error::new(PeerTargetUnreachable { reason }))
         } else {
             Err(anyhow!("unknown TLS inner content type {:#x}", inner_type))
         }
@@ -984,5 +1081,110 @@ mod recv_borrow_tests {
         assert_eq!(sink.len(), 5 + body_len, "总长 = 5B header + body_len");
         // 未 padding: body = plaintext(5) + inner_type(1) + tag(16) = 22
         assert_eq!(body_len, 5 + 1 + TAG_SIZE, "无 padding body 长度");
+    }
+}
+
+#[cfg(test)]
+mod control_record_tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    /// 0x18 "目标不可达" 记录: recv_data / recv_data_borrowed / recv_data_to 三条读取路径
+    /// 均须返回类型化错误, reason 正确, 且不得被误判为 close_notify。
+    #[tokio::test]
+    async fn target_unreachable_all_recv_paths() {
+        let master = [21u8; 32];
+
+        // recv_data (owned)
+        let (a, b) = duplex(4096);
+        let mut w = CryptoWriter::new(a, &master, true);
+        let mut r = CryptoReader::new(b, &master, false);
+        w.send_target_unreachable(TARGET_UNREACHABLE_EGRESS_BLOCKED)
+            .await
+            .unwrap();
+        let e = r.recv_data().await.unwrap_err();
+        assert_eq!(
+            target_unreachable_reason(&e),
+            Some(TARGET_UNREACHABLE_EGRESS_BLOCKED),
+            "recv_data 必须携带 EGRESS_BLOCKED reason"
+        );
+        assert!(!is_close_notify(&e), "0x18 不得被误判为 close_notify");
+
+        // recv_data_borrowed
+        let (a, b) = duplex(4096);
+        let mut w = CryptoWriter::new(a, &master, true);
+        let mut r = CryptoReader::new(b, &master, false);
+        w.send_target_unreachable(TARGET_UNREACHABLE_EGRESS_BLOCKED)
+            .await
+            .unwrap();
+        let e = r.recv_data_borrowed().await.unwrap_err();
+        assert_eq!(
+            target_unreachable_reason(&e),
+            Some(TARGET_UNREACHABLE_EGRESS_BLOCKED)
+        );
+        assert!(!is_close_notify(&e));
+
+        // recv_data_to
+        let (a, b) = duplex(4096);
+        let mut w = CryptoWriter::new(a, &master, true);
+        let mut r = CryptoReader::new(b, &master, false);
+        w.send_target_unreachable(TARGET_UNREACHABLE_EGRESS_BLOCKED)
+            .await
+            .unwrap();
+        let e = r.recv_data_to(&mut tokio::io::sink()).await.unwrap_err();
+        assert_eq!(
+            target_unreachable_reason(&e),
+            Some(TARGET_UNREACHABLE_EGRESS_BLOCKED)
+        );
+        assert!(!is_close_notify(&e));
+    }
+
+    /// close_notify (0x15): recv_data 返回类型化 PeerCloseNotify 错误 (无 unreachable reason);
+    /// recv_data_to 返回 Ok(None) (正常关闭语义)。
+    #[tokio::test]
+    async fn close_notify_record() {
+        let master = [22u8; 32];
+
+        let (a, b) = duplex(4096);
+        let mut w = CryptoWriter::new(a, &master, true);
+        let mut r = CryptoReader::new(b, &master, false);
+        w.send_close_notify().await.unwrap();
+        let e = r.recv_data().await.unwrap_err();
+        assert!(is_close_notify(&e), "0x15 必须被识别为 close_notify");
+        assert!(
+            target_unreachable_reason(&e).is_none(),
+            "close_notify 不得携带 unreachable reason"
+        );
+
+        let (a, b) = duplex(4096);
+        let mut w = CryptoWriter::new(a, &master, true);
+        let mut r = CryptoReader::new(b, &master, false);
+        w.send_close_notify().await.unwrap();
+        let out = r.recv_data_to(&mut tokio::io::sink()).await.unwrap();
+        assert!(
+            out.is_none(),
+            "recv_data_to 遇 close_notify 须返回 Ok(None)"
+        );
+    }
+
+    /// 普通错误 (对端直接 drop / 裸 EOF): 既不是 close_notify 也不携带 unreachable reason,
+    /// 调用方据此区分"路径截断"与"对端主动完整结束"。
+    #[tokio::test]
+    async fn bare_eof_is_not_close_notify() {
+        let master = [23u8; 32];
+
+        let (a, b) = duplex(4096);
+        let mut r = CryptoReader::new(b, &master, false);
+        drop(a); // 对端直接丢弃传输: 裸 EOF, 无任何 close_notify
+        let e = r.recv_data().await.unwrap_err();
+        assert!(!is_close_notify(&e), "裸 EOF 不得被误判为 close_notify");
+        assert!(target_unreachable_reason(&e).is_none());
+
+        let (a, b) = duplex(4096);
+        let mut r = CryptoReader::new(b, &master, false);
+        drop(a);
+        let e = r.recv_data_borrowed().await.unwrap_err();
+        assert!(!is_close_notify(&e));
+        assert!(target_unreachable_reason(&e).is_none());
     }
 }

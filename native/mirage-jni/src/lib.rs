@@ -107,11 +107,16 @@ impl std::io::Write for PanelWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let s = String::from_utf8_lossy(buf);
         mirage_core::monitor::recent_logs_push(&s);
+        // release 构建不做热路径无效 stderr syscall (日志经面板环形缓冲消费);
+        // 仅 debug 构建保留 stderr 输出便于本地调试。
+        #[cfg(debug_assertions)]
         std::io::stderr().write_all(buf)?;
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        std::io::stderr().flush()
+        #[cfg(debug_assertions)]
+        std::io::stderr().flush()?;
+        Ok(())
     }
 }
 
@@ -147,7 +152,7 @@ fn init_logging() {
     LOG_INIT.call_once(|| {
         raise_nofile_limit();
         let default_filter = EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "mirage_core=debug,mirage_jni=debug".into());
+            .unwrap_or_else(|_| "mirage_core=info,mirage_jni=info".into());
         let (filter_layer, reload_handle) = reload::Layer::new(default_filter);
         if let Ok(mut lock) = RELOAD_HANDLE.lock() {
             *lock = Some(reload_handle);
@@ -257,8 +262,7 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_start(
                 return 0;
             }
         }
-        mirage_core::monitor::reset_session();
-        mirage_core::tun::dns::clear_direct_cache();
+        // 会话统计与直连 DNS 缓存的重置由同一函数内的 Engine::new 完成, 此处不再重复调用
         STARTED.store(true, Ordering::SeqCst);
 
         let uri_str: String = match env.get_string(&uri) {
@@ -403,8 +407,13 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_start(
         // 专用 tokio runtime (独立线程, 不占主线程)。必须先建 runtime 再在其内部
         // 调 Engine::new —— WarmPool::new 会 tokio::spawn 预热任务, 无 runtime 上下文
         // 直接 panic (JNI 边界 panic = abort = App 闪退, 真机实测踩坑)。
+        // worker 线程数自适应: 原固定 2 线程在高速下载多连接场景下成为数据面瓶颈;
+        // 按 CPU 核数 clamp 到 4–8, 低端设备不至于过度开销。
+        let worker_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 8))
+            .unwrap_or(4);
         let rt = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(worker_threads)
             .enable_all()
             .thread_name("mirage-core")
             .build()

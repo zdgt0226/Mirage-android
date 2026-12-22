@@ -127,6 +127,17 @@ impl MemoryWriter {
         q.push_back(line.to_string());
     }
 
+    /// 非阻塞推送 (日志热路径): 不抢环形缓冲互斥锁, 直接入后台线程队列;
+    /// 队列满时计数丢弃, 绝不让调用方被日志量阻塞。
+    pub fn push_async(&self, line: String) {
+        if line.is_empty() {
+            return;
+        }
+        if self.tx.try_send(line).is_err() {
+            DROPPED_LOGS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn len(&self) -> usize {
         let q = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
         q.len()
@@ -203,12 +214,17 @@ pub fn clear_logs() {
 }
 
 /// 追加一行日志 (tracing writer 转发用)。
+///
+/// 走异步通道 [`MemoryWriter::push_async`]: 不抢环形缓冲锁, 空行/空串不发。
 pub fn recent_logs_push(line: &str) {
     let mut s = line.to_string();
     if s.ends_with('\n') {
         s.pop();
     }
-    global_logger().write_line(&s);
+    if s.is_empty() {
+        return;
+    }
+    global_logger().push_async(s);
 }
 
 /// 生成结构化内核诊断快照 JSON (用于一键诊断包导出与离线分析)。
@@ -591,4 +607,40 @@ pub fn reset_session() {
         q.clear();
     }
     tracing::info!("[Monitor] 会话级状态已重置 (活跃连接、隧道活跃时间戳、速率采样)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// recent_logs_push 经异步通道最终写入环形缓冲, 且热路径不阻塞:
+    /// 一次性推送超过通道容量 (2000) 的行也必须立即返回 (满则计数丢弃)。
+    #[test]
+    fn recent_logs_push_is_async_and_non_blocking() {
+        let start = std::time::Instant::now();
+        for i in 0..5000 {
+            recent_logs_push(&format!("mirage-p0-bench-{i}"));
+        }
+        recent_logs_push(""); // 空串直接跳过, 不入队
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "日志推送必须非阻塞, 实测 {:?}",
+            start.elapsed()
+        );
+
+        // 异步通道最终写入环形缓冲: 重复推标记行 (通道满时被丢弃则下轮重试),
+        // 直到它出现在环形缓冲尾部。同时验证尾部 `\n` 被剥离 (存的是原始内容)。
+        let marker = "mirage-p0-marker";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut found = false;
+        while std::time::Instant::now() < deadline {
+            recent_logs_push(&format!("{marker}\n"));
+            if global_logger().get_logs().iter().any(|l| l == marker) {
+                found = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(found, "recent_logs_push 未在超时内经异步通道写入环形缓冲");
+    }
 }

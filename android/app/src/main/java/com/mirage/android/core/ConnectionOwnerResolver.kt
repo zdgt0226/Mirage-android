@@ -15,8 +15,9 @@ import java.net.InetSocketAddress
  * Android 应用连接归属精准溯源解析器 (Connection Owner Resolver)。
  *
  * 架构特性:
- * 1. Android 10+ (API 29+): 优先调用 `ConnectivityManager.getConnectionOwnerUid(protocol, localAddr, remoteAddr)`，
- *    由于 CoreService 运行为活动 VpnService，具备免特权系统级查询权限。
+ * 1. Android 10+ (API 29+): 仅调用 `ConnectivityManager.getConnectionOwnerUid(protocol, localAddr, remoteAddr)`，
+ *    由于 CoreService 运行为活动 VpnService，具备免特权系统级查询权限；
+ *    Android 10+ SELinux 强制拒绝读取 `/proc/net/tcp*`，故查询失败时不再回退 procfs（回退必失败且白耗 syscall）。
  * 2. Android 9 及以下 (API 28, 如 Sony XZ1 Compact / BH905W2A9G): 读取 `/proc/net/tcp`、`/proc/net/udp`、
  *    `/proc/net/tcp6`、`/proc/net/udp6` 表项，通过客户端临时端口 (ephemeral src_port) 快速匹配 UID。
  * 3. 性能保护: 仅在 TCP 握手完成与 UDP 流新建时单次查询，并结合双层 LRU 缓存 (UID 映射持久缓存 + 端口临时缓存)。
@@ -55,18 +56,17 @@ object ConnectionOwnerResolver {
     fun resolve(protocol: Int, srcIp: String, srcPort: Int, dstIp: String, dstPort: Int): String? {
         if (srcPort <= 0) return null
 
-        Log.d("ConnOwnerResolver", "resolve: proto=$protocol, src=$srcIp:$srcPort, dst=$dstIp:$dstPort")
         var resolvedUid: Int? = null
 
-        // 1. Android 10+ (API 29+) 优先使用 ConnectivityManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Android 10+ (API 29+): 仅通过 ConnectivityManager 查询。
+            // SELinux 强制拒绝 /proc/net/tcp*，查询失败时不得回退 procfs。
             val cm = connectivityManager
             if (cm != null) {
                 resolvedUid = runCatching {
                     val local = InetSocketAddress(InetAddress.getByName(srcIp), srcPort)
                     val remote = InetSocketAddress(InetAddress.getByName(dstIp), dstPort)
                     val uid = cm.getConnectionOwnerUid(protocol, local, remote)
-                    Log.d("ConnOwnerResolver", "getConnectionOwnerUid(proto=$protocol, local=$local, remote=$remote) -> $uid")
                     if (uid > 0 && uid != Process.INVALID_UID) uid else null
                 }.onFailure { e ->
                     Log.w("ConnOwnerResolver", "getConnectionOwnerUid 抛出异常: ${e.message}", e)
@@ -74,12 +74,9 @@ object ConnectionOwnerResolver {
             } else {
                 Log.w("ConnOwnerResolver", "connectivityManager 为 null!")
             }
-        }
-
-        // 2. Android 9 / API 28 或系统 API 失败时，通过 procfs 读取
-        if (resolvedUid == null) {
+        } else {
+            // Android 9 / API 28 及以下: 通过 procfs 读取
             resolvedUid = resolveUidFromProcfs(protocol, srcIp, srcPort)
-            Log.d("ConnOwnerResolver", "resolveUidFromProcfs -> $resolvedUid")
         }
 
         val uid = resolvedUid ?: return null
@@ -89,9 +86,7 @@ object ConnectionOwnerResolver {
             return appContext?.packageName ?: "com.mirage.android"
         }
 
-        val packageName = getPackageNameForUid(uid)
-        Log.d("ConnOwnerResolver", "uid=$uid -> package=$packageName")
-        return packageName
+        return getPackageNameForUid(uid)
     }
 
     /**
@@ -107,7 +102,6 @@ object ConnectionOwnerResolver {
         val pkg = runCatching {
             val list = pm.getPackagesForUid(uid)
             val name = pm.getNameForUid(uid)
-            Log.d("ConnOwnerResolver", "getPackagesForUid($uid) -> ${list?.contentToString()}, getNameForUid -> $name")
             list?.firstOrNull() ?: name
         }.onFailure { e ->
             Log.w("ConnOwnerResolver", "getPackageNameForUid($uid) 失败: ${e.message}", e)

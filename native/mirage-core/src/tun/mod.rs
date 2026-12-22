@@ -39,8 +39,8 @@ pub mod sniffer;
 pub mod tcp;
 pub mod udp;
 
-use std::collections::HashMap;
-use std::os::fd::RawFd;
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -74,6 +74,12 @@ const DEAD_SOCKET_GRACE: Duration = Duration::from_secs(2);
 const CLOSING_ORPHAN_TTL: Duration = Duration::from_secs(15);
 /// 泵的定时 tick (驱动 smoltcp 计时器: 重传/窗口/超时)。
 const PUMP_TICK: Duration = Duration::from_millis(25);
+/// DNS 查询并发处理上限: route_rx_packet 用信号量限制 spawn 数量,
+/// 防止 DNS 风暴下任务无限膨胀 (超限的查询直接丢弃, 由上层重试兜底)。
+const MAX_CONCURRENT_DNS: usize = 64;
+/// 泵本地 tx 积压上限: 内核写缓冲持续满 (EAGAIN 背压) 时最多暂存的包数。
+/// 超限才防御性丢最老包, 避免极端背压下 OOM; IP 层尽力而为, 丢包由上层重传兜底。
+const MAX_PENDING_TX: usize = 2048;
 
 pub struct TunConfig {
     pub mtu: usize,
@@ -106,6 +112,27 @@ struct TunInner {
     closing: HashMap<SocketHandle, (Instant, usize)>,
     /// Closed / TimeWait 状态首次进入的时刻 (见 [`DEAD_SOCKET_GRACE`])。
     dead_at: HashMap<SocketHandle, Instant>,
+    /// 连接代次发号器: prescan 每建一条 socket 分配递增 gen 写入 [`Self::handle_gen`]。
+    next_gen: u64,
+    /// socket 句柄 → 连接代次。句柄有效性 O(1) 校验, 且防 smoltcp 槽位复用 (ABA):
+    /// 旧句柄即使被新连接复用, 代次不同也必被拒绝。
+    handle_gen: HashMap<SocketHandle, u64>,
+}
+
+/// O(1) 句柄有效性校验: 仅当代次一致才放行, 防 smoltcp 槽位复用的 ABA 误认。
+pub(crate) fn handle_is_current(
+    gen_map: &HashMap<SocketHandle, u64>,
+    handle: SocketHandle,
+    gen: u64,
+) -> bool {
+    gen_map.get(&handle) == Some(&gen)
+}
+
+/// 本地虚拟 TUN 管道关闭 Nagle 与 Delayed ACK: 二者任何一项都会给交互式小包
+/// (ACK / 请求头)平白增加 10–40ms 延迟, 而环回语义的 TUN 管道上合包毫无收益。
+fn configure_tcp_socket(sock: &mut stcp::Socket) {
+    sock.set_nagle_enabled(false);
+    sock.set_ack_delay(None);
 }
 
 /// socket 是否处于「本端已关闭、等对端收尾」的状态。
@@ -144,6 +171,10 @@ fn should_reap(
 /// TUN 引擎。`start` 后持有读线程 JoinHandle 与泵任务句柄。
 pub struct TunStack {
     inner: Arc<StdMutex<TunInner>>,
+    /// smoltcp 时钟起点 (TunStack::start 时初始化一次)。
+    /// 所有 `iface.poll` 必须传 `smol_now(start)`, 否则 smoltcp 时钟冻结在 t=0,
+    /// RTO 重传 / Delayed ACK / 零窗口探测 / RTT 估算 / KeepAlive / TIME-WAIT 全部失效。
+    pub(crate) start: Instant,
     /// 引擎引用, 支持**运行时热切换** (节点切换: setNode 时替换整个 Engine)。
     engine: Arc<arc_swap::ArcSwap<Engine>>,
     wake: Arc<Notify>,
@@ -157,6 +188,11 @@ pub struct TunStack {
     udp: Arc<crate::tun::udp::UdpEngine>,
     /// 用于即时唤醒 reader 读线程退出的管道写端。
     wake_pipe_write: std::sync::atomic::AtomicI32,
+    /// 原始出站包通道: [`TunStack::write_raw`] 遇 EAGAIN (内核缓冲满) 时入队,
+    /// 由泵合批写回 TUN fd (事件驱动背压), 取代原先「yield 3 次即静默丢包」。
+    raw_tx: tokio::sync::mpsc::Sender<PooledBuf>,
+    /// DNS 查询并发上限信号量 (见 [`MAX_CONCURRENT_DNS`])。
+    dns_sem: Arc<tokio::sync::Semaphore>,
 }
 
 fn lock_inner(s: &Arc<StdMutex<TunInner>>) -> std::sync::MutexGuard<'_, TunInner> {
@@ -198,9 +234,9 @@ impl TunStack {
         };
 
         let if_cfg = IfConfig::new(HardwareAddress::Ip);
-        let now = std::time::Instant::now();
+        let start = Instant::now();
         let mut device = TunDevice::new(cfg.mtu);
-        let mut iface = Interface::new(if_cfg, &mut device, smol_now(now));
+        let mut iface = Interface::new(if_cfg, &mut device, smol_now(start));
         iface.update_ip_addrs(|addrs| {
             let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(cfg.local_addr), 32));
         });
@@ -223,6 +259,8 @@ impl TunStack {
             created_at: HashMap::new(),
             closing: HashMap::new(),
             dead_at: HashMap::new(),
+            next_gen: 0,
+            handle_gen: HashMap::new(),
         }));
 
         let mtu = cfg.mtu;
@@ -234,8 +272,12 @@ impl TunStack {
             (-1, -1)
         };
 
+        // 原始出站通道: write_raw 遇 EAGAIN 入队 (不 yield 不丢包), 泵侧 raw_rx 合批写回。
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::channel::<PooledBuf>(512);
+
         let stack = Arc::new(Self {
             inner,
+            start,
             udp: Arc::new(crate::tun::udp::UdpEngine::new(Arc::clone(&engine))),
             wake: Arc::new(Notify::new()),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -243,6 +285,8 @@ impl TunStack {
             engine: Arc::new(arc_swap::ArcSwap::from(Arc::clone(&engine))),
             fd: std::sync::atomic::AtomicI32::new(fd),
             wake_pipe_write: std::sync::atomic::AtomicI32::new(wake_pipe_write),
+            raw_tx,
+            dns_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS)),
         });
 
         // 读线程: TUN fd → 内核 poll 阻塞唤醒(0 CPU自旋/0排队延迟) → 突发批读 → 缓冲池零拷贝入队 → 泵
@@ -335,9 +379,33 @@ impl TunStack {
             let _ = reader_stack.engine.clone(); // keep alive until thread exit
         });
 
+        // pump 专用写 fd: 单独 dup 一份, 供 AsyncFd 注册 EPOLLOUT 做事件驱动背压。
+        // OwnedFd 随 pump 退出自动 drop 关闭, 绝不泄漏 fd。
+        let tx_fd = unsafe { libc::dup(fd) };
+        if tx_fd < 0 {
+            // 启动失败清理: stop() 幂等, 关主 fd 并唤醒读线程退出。
+            stack.stop();
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe {
+            let flags = libc::fcntl(tx_fd, libc::F_GETFL);
+            libc::fcntl(tx_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        };
+        let async_tx_fd = match tokio::io::unix::AsyncFd::with_interest(
+            unsafe { OwnedFd::from_raw_fd(tx_fd) },
+            tokio::io::Interest::WRITABLE,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                // with_interest 失败时已消费并关闭 tx fd; stop() 清理主 fd 与读线程。
+                stack.stop();
+                return Err(e);
+            }
+        };
+
         // 泵任务
         let pump_stack = stack.clone();
-        tokio::spawn(pump(pump_stack, rx));
+        tokio::spawn(pump(pump_stack, rx, raw_rx, async_tx_fd));
 
         // 启动本机调试 REST API (127.0.0.1:9090)。
         // 该接口无鉴权且 loopback 在 Android 上不做 App 间隔离, 仅在显式开启
@@ -373,19 +441,22 @@ impl TunStack {
         crate::tun::dns::clear_direct_cache();
     }
 
+    /// 驱动一次 smoltcp poll (同步, 不发送唤醒信号; 泵的定时 tick 路径用)。
+    fn poll_smoltcp(&self) {
+        let mut g = lock_inner(&self.inner);
+        let TunInner {
+            iface,
+            device,
+            sockets,
+            ..
+        } = &mut *g;
+        iface.poll(smol_now(self.start), device, sockets);
+    }
+
     /// 驱动一次 smoltcp poll (同步, 从 socket 访问方调用, 如 TCP relay 写完后)。
-    /// 用完必须 notify 泵去 drain tx + 写回 TUN。
+    /// 用完必须 notify 泵去 collect tx + 写回 TUN。
     pub fn poll_now(&self) {
-        {
-            let mut g = lock_inner(&self.inner);
-            let TunInner {
-                iface,
-                device,
-                sockets,
-                ..
-            } = &mut *g;
-            iface.poll(smol_now(Instant::now()), device, sockets);
-        }
+        self.poll_smoltcp();
         self.wake.notify_one();
     }
 
@@ -398,138 +469,271 @@ impl TunStack {
     }
 }
 
-/// 泵: rx 包 / 定时 tick / 外部唤醒 → 批处理合并 + pre-scan + poll → drain tx 写回 TUN。
-async fn pump(stack: Arc<TunStack>, mut rx: tokio::sync::mpsc::Receiver<PooledBuf>) {
+/// 把 pending tx 包刷回 TUN fd (非阻塞直写)。
+///
+/// 返回 `true` = 遇内核缓冲满 (EAGAIN/EWOULDBLOCK), 包保留在队首, 需等 AsyncFd
+/// 的 writable (EPOLLOUT) 事件再续写 —— 这就是事件驱动背压, 取代原先
+/// 「yield 3 次就静默丢包」的做法; `EINTR` 重试, 其他错误丢弃该包继续。
+fn flush_tx(fd: RawFd, pending: &mut VecDeque<PooledBuf>) -> bool {
+    while let Some(pkt) = pending.front() {
+        let written = unsafe { libc::write(fd, pkt.as_ptr() as *const libc::c_void, pkt.len()) };
+        if written >= 0 {
+            pending.pop_front();
+            continue;
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno == libc::EINTR {
+            continue;
+        }
+        if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+            return true;
+        }
+        debug!("[TUN] tx 写入失败 (errno={errno}), 丢弃该包");
+        pending.pop_front();
+    }
+    false
+}
+
+/// 原始出站包直写: 成功即返回; `EINTR` 重试; `EAGAIN`/`EWOULDBLOCK` (内核缓冲满)
+/// 时把包压入 `raw_tx` 交给泵做事件驱动背压续写 (**绝不 yield 重试、绝不静默丢包**);
+/// 通道满才防御性丢弃并告警。其他 errno 丢弃该包并告警。
+///
+/// `write_fn` 返回 `Ok(写入字节数)` 或 `Err(errno)`, 抽成参数便于单测模拟内核行为。
+fn write_raw_or_enqueue<F>(
+    pkt: &[u8],
+    raw_tx: &tokio::sync::mpsc::Sender<PooledBuf>,
+    mut write_fn: F,
+) where
+    F: FnMut(&[u8]) -> Result<usize, i32>,
+{
+    loop {
+        match write_fn(pkt) {
+            Ok(_) => return,
+            Err(errno) if errno == libc::EINTR => continue,
+            Err(errno) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => {
+                // 内核写缓冲满: 入队等泵续写。通道满 (512 包积压) 才丢, 并显式告警。
+                if raw_tx.try_send(PooledBuf::from_slice(pkt)).is_err() {
+                    debug!(
+                        "[TUN] raw tx 积压通道已满, 丢弃 {} 字节出站包 (errno={errno})",
+                        pkt.len()
+                    );
+                }
+                return;
+            }
+            Err(errno) => {
+                debug!("[TUN] raw tx 写入失败 (errno={errno}), 丢弃该包");
+                return;
+            }
+        }
+    }
+}
+
+/// 泵: rx 包 / 原始出站包 / 定时 tick / 外部唤醒 → 批处理合并 + pre-scan + 单次 poll →
+/// collect tx 后经事件驱动背压写回 TUN fd。
+async fn pump(
+    stack: Arc<TunStack>,
+    mut rx: tokio::sync::mpsc::Receiver<PooledBuf>,
+    mut raw_rx: tokio::sync::mpsc::Receiver<PooledBuf>,
+    async_tx_fd: tokio::io::unix::AsyncFd<OwnedFd>,
+) {
     let mut tick = tokio::time::interval(PUMP_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // 僵尸 socket 回收与数据面 tick 解耦: 低频每秒一次即可, 不占每批 RX 的锁开销。
+    let mut sweep_tick = tokio::time::interval(Duration::from_secs(1));
+    sweep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let tx_fd = async_tx_fd.as_raw_fd();
+    let mut pending_tx: VecDeque<PooledBuf> = VecDeque::new();
+
     loop {
         tokio::select! {
+            // 停止信号恒为第一分支, 保证随时可响应退出。
             _ = stack.stop_notify.notified() => break,
             maybe_pkt = rx.recv() => {
                 match maybe_pkt {
                     Some(pkt) => {
-                        stack.handle_rx_packet(pkt);
-                        // 批处理消费 (Batch Coalescing): 一次性消化通道中积攒的数据包 (最多 32 个), 显著减少 smoltcp 锁开销与上下文切换
+                        // 真正合批 (Batch Coalescing): 一次性消化通道中积攒的数据包 (共最多 32 个)。
+                        // UDP/DNS/Fake-IP ICMP 照旧分流; 进入 smoltcp 的包先逐个 prescan
+                        // (仅 SYN 包会加锁建 catcher), 再在**单次加锁**下整批入设备队列,
+                        // 最后只调用 1 次 iface.poll —— 显著减少锁开销与上下文切换。
+                        let mut batch: Vec<PooledBuf> = Vec::with_capacity(32);
+                        if let Some(p) = stack.route_rx_packet(pkt) {
+                            stack.prescan(&p);
+                            batch.push(p);
+                        }
                         let mut drained = 0;
-                        while drained < 32 {
+                        while drained < 31 {
                             match rx.try_recv() {
                                 Ok(next_pkt) => {
-                                    stack.handle_rx_packet(next_pkt);
                                     drained += 1;
+                                    if let Some(p) = stack.route_rx_packet(next_pkt) {
+                                        stack.prescan(&p);
+                                        batch.push(p);
+                                    }
                                 }
                                 Err(_) => break,
                             }
                         }
-                        stack.drain_tx();
-                        stack.sweep();
+                        if !batch.is_empty() {
+                            let mut g = lock_inner(&stack.inner);
+                            let TunInner {
+                                iface,
+                                device,
+                                sockets,
+                                ..
+                            } = &mut *g;
+                            for p in batch.drain(..) {
+                                device.push_rx(p);
+                            }
+                            iface.poll(smol_now(stack.start), device, sockets);
+                        }
+                        stack.collect_tx(&mut pending_tx);
+                        flush_tx(tx_fd, &mut pending_tx);
                     }
                     None => break, // 读线程退出 (fd 关闭)
                 }
             }
+            // 原始出站包 (write_raw 遇 EAGAIN 入队): 合批直写 tx fd, 绕开 smoltcp。
+            Some(pkt) = raw_rx.recv() => {
+                let mut batch: Vec<PooledBuf> = Vec::with_capacity(32);
+                batch.push(pkt);
+                while batch.len() < 32 {
+                    match raw_rx.try_recv() {
+                        Ok(p) => batch.push(p),
+                        Err(_) => break,
+                    }
+                }
+                for p in batch {
+                    pending_tx.push_back(p);
+                }
+                // 与 collect_tx 同款丢最老保护: 极端背压下防 OOM。
+                let mut dropped = 0usize;
+                while pending_tx.len() > MAX_PENDING_TX {
+                    pending_tx.pop_front();
+                    dropped += 1;
+                }
+                if dropped > 0 {
+                    debug!(
+                        "[TUN] tx 积压超过 {} 包, 防御性丢弃最老 {} 包",
+                        MAX_PENDING_TX, dropped
+                    );
+                }
+                // 遇 EAGAIN 由下方 async_tx_fd.writable() 分支续写 (事件驱动背压)。
+                flush_tx(tx_fd, &mut pending_tx);
+            }
             _ = tick.tick() => {
-                stack.drain_tx();
-                stack.sweep();
+                // 定时 tick 必须驱动 iface.poll (重传/零窗口探测/TIME-WAIT 等 smoltcp
+                // 计时器全靠它), 再收集并刷出 tx 包。
+                stack.poll_smoltcp();
+                stack.collect_tx(&mut pending_tx);
+                flush_tx(tx_fd, &mut pending_tx);
+            }
+            // 内核写缓冲就绪 (EPOLLOUT): 续写上一轮 EAGAIN 留下的积压包。
+            guard = async_tx_fd.writable(), if !pending_tx.is_empty() => {
+                match guard {
+                    Ok(mut g) => {
+                        if flush_tx(tx_fd, &mut pending_tx) {
+                            // 仅在确实遇到 EAGAIN 时清除就绪标记: 防丢失边缘事件与空转。
+                            g.clear_ready();
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
             _ = stack.wake.notified() => {
-                stack.drain_tx();
+                stack.collect_tx(&mut pending_tx);
+                flush_tx(tx_fd, &mut pending_tx);
+            }
+            _ = sweep_tick.tick() => {
+                stack.sweep();
             }
         }
     }
-    // 泵退出: 关闭 fd 副本 (读线程会因读失败退出)
+    // 泵退出: async_tx_fd (AsyncFd<OwnedFd>) 自动 drop 关闭 tx fd 副本;
+    // stop() 幂等, 关闭主 fd 并唤醒读线程退出。
     stack.stop();
     info!("TUN 泵已退出");
 }
 
 impl TunStack {
-    /// 处理一个入站 IP 包: UDP 走直接数据报路径 (绕开 smoltcp, 见 udp.rs);
-    /// 其余 (TCP/ICMP…) 预扫描建 socket → 入设备队列 → poll。
-    fn handle_rx_packet(self: &Arc<Self>, pkt: PooledBuf) {
+    /// 分流一个入站 IP 包: UDP 走直接数据报路径 (绕开 smoltcp, 见 udp.rs),
+    /// Fake-IP ICMP 本地反射; 返回需要交给 smoltcp 的包 (None = 已在本地处理完毕)。
+    fn route_rx_packet(self: &Arc<Self>, pkt: PooledBuf) -> Option<PooledBuf> {
         // UDP: 直接数据报路径 (按 (client,dst) 建流, 回程伪源构包)
         if let Some((src, dst, payload)) = crate::tun::udp::parse_udp_datagram(&pkt) {
             if dst.port() == 53 {
-                // Anycast DNS 劫持: 拦截发往任何目标 IP 的 53 端口 UDP DNS 查询，伪源原路应答，彻底消除 DNS 泄漏
-                crate::tun::dns::handle_dns_query(Arc::clone(self), src, dst, payload);
-                return;
+                // Anycast DNS 劫持: 拦截发往任何目标 IP 的 53 端口 UDP DNS 查询，伪源原路应答，彻底消除 DNS 泄漏。
+                // 移出泵主循环: 信号量限并发地 spawn 处理, 避免 DNS 风暴阻塞整条协议栈。
+                match self.dns_sem.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        let stack = Arc::clone(self);
+                        let q = payload.to_vec();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            crate::tun::dns::handle_dns_query(stack, src, dst, &q);
+                        });
+                    }
+                    Err(_) => {
+                        debug!(
+                            "[TUN] DNS 并发处理超过上限 {}, 丢弃本次查询",
+                            MAX_CONCURRENT_DNS
+                        );
+                    }
+                }
+                return None;
             }
             self.udp.feed(Arc::clone(self), src, dst, payload, &pkt);
-            return;
+            return None;
         }
 
         // ICMP Echo Request for Fake-IP: 本地反射 (ping 代理域名可通, 对齐 Clash/Sing-box 体验)
         if let Some(reply) = handle_fake_ip_icmp_echo(self, &pkt) {
             self.write_raw(&reply);
-            return;
+            return None;
         }
 
-        // TCP / 其他 → smoltcp
-        self.prescan(&pkt);
-
-        let mut g = lock_inner(&self.inner);
-        let TunInner {
-            iface,
-            device,
-            sockets,
-            ..
-        } = &mut *g;
-        device.push_rx(pkt);
-        iface.poll(smol_now(Instant::now()), device, sockets);
+        // TCP / 其他 → smoltcp (由 pump 合批入队 + 单次 poll)
+        Some(pkt)
     }
 
-    /// 直接把一个 IP 包写回 TUN fd (UDP 回程/DNS 应答用)。无锁内核直写 (带 EAGAIN 重试)。
+    /// 直接把一个 IP 包写回 TUN fd (UDP 回程/DNS 应答用)。无锁内核直写;
+    /// 遇 EAGAIN 不再 yield 重试, 而是入队 [`Self::raw_tx`] 由泵事件驱动续写, 不丢包不阻塞。
     pub fn write_raw(&self, pkt: &[u8]) {
         let fd = self.fd.load(Ordering::SeqCst);
         if fd < 0 || self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        let mut retries = 0;
-        loop {
+        write_raw_or_enqueue(pkt, &self.raw_tx, |buf| {
             let written =
-                unsafe { libc::write(fd, pkt.as_ptr() as *const libc::c_void, pkt.len()) };
+                unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
             if written >= 0 {
-                break;
+                Ok(written as usize)
+            } else {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
             }
-            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if errno == libc::EAGAIN && retries < 3 {
-                retries += 1;
-                std::thread::yield_now();
-                continue;
-            }
-            break;
-        }
+        })
     }
 
-    /// 把 smoltcp 产出的出站包全部写回 TUN fd。**锁外无锁内核直写 (带 EAGAIN 重试)**。
-    fn drain_tx(&self) {
-        let fd = self.fd.load(Ordering::SeqCst);
-        if fd < 0 || self.stopped.load(Ordering::SeqCst) {
-            return;
-        }
-        let mut out = Vec::with_capacity(32);
+    /// 收集 smoltcp 产出的全部出站包到泵的本地积压队列 (**单次加锁**)。
+    /// 实际写回由 [`flush_tx`] 以事件驱动背压完成, EAGAIN 不再静默丢包。
+    fn collect_tx(&self, out: &mut VecDeque<PooledBuf>) {
         {
             let mut g = lock_inner(&self.inner);
             while let Some(p) = g.device.pop_tx() {
-                out.push(p);
+                out.push_back(p);
             }
         }
-        if out.is_empty() {
-            return;
+        // 背压上限保护: 仅当超过 MAX_PENDING_TX 才防御性丢最老包。
+        let mut dropped = 0usize;
+        while out.len() > MAX_PENDING_TX {
+            out.pop_front();
+            dropped += 1;
         }
-        for p in &out {
-            let mut retries = 0;
-            loop {
-                let written =
-                    unsafe { libc::write(fd, p.as_ptr() as *const libc::c_void, p.len()) };
-                if written >= 0 {
-                    break;
-                }
-                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if errno == libc::EAGAIN && retries < 3 {
-                    retries += 1;
-                    std::thread::yield_now();
-                    continue;
-                }
-                break;
-            }
+        if dropped > 0 {
+            debug!(
+                "[TUN] tx 积压超过 {} 包, 防御性丢弃最老 {} 包",
+                MAX_PENDING_TX, dropped
+            );
         }
     }
 
@@ -582,6 +786,7 @@ impl TunStack {
             g.created_at.remove(&h);
             g.closing.remove(&h);
             g.dead_at.remove(&h);
+            g.handle_gen.remove(&h);
             g.sockets.remove(h);
         }
     }
@@ -665,6 +870,8 @@ impl TunStack {
             stcp::SocketBuffer::new(vec![0u8; buf_size]),
             stcp::SocketBuffer::new(vec![0u8; buf_size]),
         );
+        // 本地虚拟 TUN 管道: 关 Nagle 与 Delayed ACK (DNS 与普通 TCP 一律如此)。
+        configure_tcp_socket(&mut sock);
         if !is_dns {
             sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(45)));
         }
@@ -693,6 +900,9 @@ impl TunStack {
             return;
         }
         g.created_at.insert(handle, Instant::now());
+        // 分配连接代次: 句柄有效性 O(1) 校验 + 防槽位复用 ABA (见 [`handle_is_current`])。
+        g.next_gen += 1;
+        g.handle_gen.insert(handle, g.next_gen);
 
         // spawn relay (TCP: 等 Established 后转发)
         let stack = self.clone_arc();
@@ -710,8 +920,10 @@ impl TunStack {
     }
 }
 
+/// smoltcp 时钟: 以 [`TunStack::start`] 为起点。saturating 减法避免起点晚于
+/// 当前时刻时的减法溢出 (原实现传 `Instant::now()` 当起点, 时钟恒 ~0µs 永久冻结)。
 fn smol_now(start: Instant) -> SmolInstant {
-    SmolInstant::from_micros((Instant::now().duration_since(start).as_micros()) as i64)
+    SmolInstant::from_micros(Instant::now().saturating_duration_since(start).as_micros() as i64)
 }
 
 /// Fake-IP ICMP Echo 本地反射 (ping 代理域名可通)。
@@ -776,6 +988,95 @@ fn handle_fake_ip_icmp_echo(stack: &TunStack, pkt: &[u8]) -> Option<PooledBuf> {
         std::net::Ipv4Addr::from(src_bytes)
     );
     Some(reply)
+}
+
+#[cfg(test)]
+mod p0_perf_tests {
+    use super::*;
+
+    /// 回归: smoltcp 时钟必须随真实时间单调推进。
+    ///
+    /// 原实现把所有 `iface.poll` 的时钟参数写成 `smol_now(Instant::now())`,
+    /// 起点恒为「现在」, 返回值恒 ~0µs —— smoltcp 时钟永久冻结在 t=0,
+    /// RTO 重传 / Delayed ACK / 零窗口探测 / RTT 估算 / KeepAlive / TIME-WAIT 全部失效。
+    #[test]
+    fn smol_now_advances_monotonically() {
+        let start = Instant::now();
+        let t0 = smol_now(start);
+        std::thread::sleep(Duration::from_millis(5));
+        let t1 = smol_now(start);
+        std::thread::sleep(Duration::from_millis(5));
+        let t2 = smol_now(start);
+        assert!(t1 > t0, "smoltcp 时钟必须随真实时间推进 (不得冻结在 0)");
+        assert!(t2 > t1, "smoltcp 时钟必须单调递增");
+        // 两段 5ms sleep 至少过去 10ms (sleep 保证不短于请求时长)。
+        assert!(
+            t2.total_millis() >= 10,
+            "时钟起点必须是 TunStack 启动时刻, 实测 {}µs",
+            t2.total_micros()
+        );
+    }
+
+    /// 回归: 新建的 smoltcp TCP socket 必须关闭 Nagle 与 Delayed ACK。
+    ///
+    /// 本地虚拟 TUN 管道上二者任何一项都会给交互式小包平白加 10–40ms 延迟。
+    #[test]
+    fn tcp_socket_disables_nagle_and_ack_delay() {
+        let mut sock = stcp::Socket::new(
+            stcp::SocketBuffer::new(vec![0u8; 1024]),
+            stcp::SocketBuffer::new(vec![0u8; 1024]),
+        );
+        // 前提: smoltcp 默认开启 Nagle 与 Delayed ACK。
+        assert!(sock.nagle_enabled());
+        assert!(sock.ack_delay().is_some());
+
+        configure_tcp_socket(&mut sock);
+
+        assert!(!sock.nagle_enabled(), "虚拟 TUN 管道必须关闭 Nagle");
+        assert_eq!(sock.ack_delay(), None, "虚拟 TUN 管道必须关闭 Delayed ACK");
+    }
+
+    /// 回归: 句柄代次校验必须在「移除」与「槽位复用 (ABA)」两种场景下都正确拒绝旧代次。
+    ///
+    /// 原实现用 `sockets.iter().any(|(h, _)| h == self.handle)` O(N) 线性扫描,
+    /// 且无法区分「同一槽位的新连接」与「旧连接」; 改代次校验后为 O(1) 且防 ABA。
+    #[test]
+    fn handle_gen_rejects_stale_or_reused_handle() {
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut handle_gen: HashMap<SocketHandle, u64> = HashMap::new();
+        let mut next_gen = 0u64;
+        let new_socket = || {
+            stcp::Socket::new(
+                stcp::SocketBuffer::new(vec![0u8; 64]),
+                stcp::SocketBuffer::new(vec![0u8; 64]),
+            )
+        };
+
+        // 首条连接: 代次 1 登记后校验通过。
+        let h1 = sockets.add(new_socket());
+        next_gen += 1;
+        handle_gen.insert(h1, next_gen);
+        assert!(handle_is_current(&handle_gen, h1, next_gen));
+
+        // 移除后: 旧句柄必须被拒绝 (sweep / abort 路径)。
+        handle_gen.remove(&h1);
+        sockets.remove(h1);
+        assert!(!handle_is_current(&handle_gen, h1, 1));
+
+        // ABA: smoltcp 复用同一槽位号给新连接, 代次必须递增 —— 旧代次仍被拒绝。
+        let h2 = sockets.add(new_socket());
+        assert_eq!(h1, h2, "前提: smoltcp 复用同一槽位号");
+        next_gen += 1;
+        handle_gen.insert(h2, next_gen);
+        assert!(
+            !handle_is_current(&handle_gen, h2, 1),
+            "旧代次句柄必须被拒绝 (防 ABA 复用)"
+        );
+        assert!(
+            handle_is_current(&handle_gen, h2, next_gen),
+            "新代次必须放行"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -901,5 +1202,54 @@ mod sweep_tests {
         ] {
             assert!(!should_reap(state, true, LONG_LIVED, None, None));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归: write_raw 遇 EAGAIN 时不得 yield 重试后静默丢包, 必须入队 raw_tx 由泵续写。
+    #[test]
+    fn write_raw_eagain_enqueues_instead_of_dropping() {
+        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::channel::<PooledBuf>(512);
+        let pkt = b"raw-egress-packet";
+
+        // 模拟内核写缓冲满: write_fn 恒返回 EAGAIN。
+        write_raw_or_enqueue(pkt, &raw_tx, |_| Err(libc::EAGAIN));
+
+        let got = raw_rx
+            .try_recv()
+            .expect("EAGAIN 必须入队而非丢包, 但 raw_rx 为空");
+        assert_eq!(got.as_slice(), pkt, "入队字节必须与原包完全一致 (零篡改)");
+        // 恰好一个包, 无重复无丢失。
+        assert!(
+            raw_rx.try_recv().is_err(),
+            "EAGAIN 路径只应入队一次, 不得重发"
+        );
+    }
+
+    /// EINTR 是瞬态错误: 重试成功后不得把包入队 raw_tx。
+    #[test]
+    fn write_raw_eintr_retries_without_enqueue() {
+        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::channel::<PooledBuf>(512);
+        let pkt = b"raw-egress-packet";
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+
+        write_raw_or_enqueue(pkt, &raw_tx, |_| {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Err(libc::EINTR) // 首次: 瞬态中断, 必须重试
+            } else {
+                Ok(pkt.len()) // 重试: 成功写入
+            }
+        });
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "EINTR 必须重试一次"
+        );
+        assert!(raw_rx.try_recv().is_err(), "重试成功后不得入队 raw_tx");
     }
 }

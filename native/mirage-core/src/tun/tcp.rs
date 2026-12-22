@@ -3,10 +3,13 @@
 //! 完全复用上游 WG 模块 `WgTcpStream` 的桥接模式:
 //! - smoltcp 的**轮询式** socket 用 `register_recv_waker`/`register_send_waker` 接到
 //!   tokio waker (需 `async` feature), 无数据时 Pending 而不是 sleep。
-//! - 每次 `send_slice`/`recv_slice` 之后必须 `poll_now()` 驱动 smoltcp 生成 IP 包
-//!   (否则要等下一个 25ms tick, 每个往返白加延迟)。
+//! - 每次 `send_slice`/`recv_slice` 之后必须在**同一次持锁期间**驱动 smoltcp 生成
+//!   IP 包 (否则要等下一个 25ms tick, 每个往返白加延迟), 释放锁后再 notify 泵刷出 tx。
 //! - socket 关闭必须**先 poll 再 remove**: FIN 是 poll 遍历仍在 SocketSet 里的 socket
 //!   时才生成的; remove 在 poll 之后, 否则 FIN 永远发不出去。
+//! - 句柄有效性用连接代次 (`handle_gen`) O(1) 校验, 防 smoltcp 槽位复用 (ABA)。
+//! - 读写半程拆分用 [`TunTcpStream::into_split`] (共享 `Arc<TunTcpInner>`, 无额外锁),
+//!   不用 `tokio::io::split` (后者对同一连接读写互斥)。
 
 use std::io;
 use std::pin::Pin;
@@ -21,7 +24,7 @@ use tracing::{debug, warn};
 
 use crate::proxy::outbound::Address;
 use crate::proxy::tunnel::Tunnel;
-use crate::tun::{lock_inner, smol_now, TunInner, TunStack};
+use crate::tun::{handle_is_current, lock_inner, smol_now, TunInner, TunStack};
 
 /// 活跃 TCP 连接计数 (含隧道/直连, 流量监测用)。
 pub static TCP_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -37,175 +40,52 @@ impl Drop for TcpActiveGuard {
 /// 建连 (SYN→Established) 超时。catcher 被 SYN 接住后一般一个 RTT 内完成握手。
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// 一条已建立的 TCP 连接 (smoltcp 侧)。
-pub struct TunTcpStream {
+/// 一条已建立连接的共享状态: 读/写半程 (`into_split`) 与未拆分的 [`TunTcpStream`]
+/// 都经 `Arc` 共享它, 全部引用 drop 后才在 [`TunTcpInner::drop`] 里优雅 `close()`。
+struct TunTcpInner {
     stack: Arc<TunStack>,
     handle: SocketHandle,
+    /// 建连时登记的连接代次: O(1) 句柄有效性校验, 防 smoltcp 槽位复用 (ABA)。
+    conn_gen: u64,
     alive: Arc<AtomicBool>,
-    /// 缓存的源端 (src ip, src port) —— 对应客户端本地端口。
-    src: Option<(std::net::IpAddr, u16)>,
-    /// 缓存的目标 (dst ip, dst port) —— socket 建立后从 local_endpoint 取一次。
-    dst: Option<(std::net::IpAddr, u16)>,
 }
 
-impl TunTcpStream {
-    /// 从 catcher socket 构造; 等到 Established 才返回。
-    pub async fn from_catcher(stack: Arc<TunStack>, handle: SocketHandle) -> io::Result<Self> {
-        let stream = Self {
-            stack,
-            handle,
-            alive: Arc::new(AtomicBool::new(true)),
-            src: None,
-            dst: None,
-        };
-        match tokio::time::timeout(CONNECT_TIMEOUT, stream.wait_established()).await {
-            Ok(r) => r?,
-            Err(_) => {
-                // 超时: stream 在此 drop, Drop 会 close + remove, 不留残骸。
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "TCP 握手超时"));
-            }
-        }
-        Ok(stream)
+impl TunTcpInner {
+    /// 句柄是否仍对应当前连接 (代次一致)。调用方需已持 `TunInner` 锁。
+    fn is_current(&self, g: &TunInner) -> bool {
+        handle_is_current(&g.handle_gen, self.handle, self.conn_gen)
     }
 
-    async fn wait_established(&self) -> io::Result<()> {
-        std::future::poll_fn(|cx| {
-            let mut g = lock_inner(&self.stack.inner);
-            if !g.sockets.iter().any(|(h, _)| h == self.handle) {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "连接已被清理",
-                )));
-            }
-            let sock = g.sockets.get_mut::<tcp::Socket>(self.handle);
-            match sock.state() {
-                tcp::State::Established => Poll::Ready(Ok(())),
-                tcp::State::Closed | tcp::State::TimeWait => Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "连接被拒绝/重置",
-                ))),
-                _ => {
-                    sock.register_recv_waker(cx.waker());
-                    sock.register_send_waker(cx.waker());
-                    Poll::Pending
-                }
-            }
-        })
-        .await
-    }
-
-    /// 目标地址 (dst ip:port) —— 连接建立后调用。
-    pub fn destination(&mut self) -> Option<(std::net::IpAddr, u16)> {
-        if let Some(d) = self.dst {
-            return Some(d);
-        }
-        let g = lock_inner(&self.stack.inner);
-        if !g.sockets.iter().any(|(h, _)| h == self.handle) {
-            return None;
-        }
-        let sock = g.sockets.get::<tcp::Socket>(self.handle);
-        let d = sock.local_endpoint().map(|ep| (ep.addr.into(), ep.port));
-        drop(g);
-        self.dst = d;
-        d
-    }
-
-    /// 源地址 (src ip:port) —— 连接建立后调用 (对应客户端本地端口与临时地址)。
-    pub fn source(&mut self) -> Option<(std::net::IpAddr, u16)> {
-        if let Some(s) = self.src {
-            return Some(s);
-        }
-        let g = lock_inner(&self.stack.inner);
-        if !g.sockets.iter().any(|(h, _)| h == self.handle) {
-            return None;
-        }
-        let sock = g.sockets.get::<tcp::Socket>(self.handle);
-        let s = sock.remote_endpoint().map(|ep| (ep.addr.into(), ep.port));
-        drop(g);
-        self.src = s;
-        s
-    }
-
-    /// 取一个强制切断句柄, 见 [`TunTcpAbortHandle`]。
-    pub fn abort_handle(&self) -> TunTcpAbortHandle {
-        TunTcpAbortHandle {
-            stack: self.stack.clone(),
-            handle: self.handle,
-            alive: self.alive.clone(),
-        }
-    }
-
-    /// 关闭连接并触发优雅半关闭 (由 sweep 延迟深度回收，杜绝向客户端回送 TCP RST)。
-    pub fn close(&self) {
+    /// 优雅关闭: 发 FIN 并**在同一次持锁期间** poll 一次, 释放锁后仅 notify 泵。
+    fn close(&self) {
         if !self.alive.swap(false, Ordering::Relaxed) {
             return;
         }
         {
             let mut g = lock_inner(&self.stack.inner);
-            if g.sockets.iter().any(|(h, _)| h == self.handle) {
-                g.sockets.get_mut::<tcp::Socket>(self.handle).close();
+            if self.is_current(&g) {
+                let TunInner {
+                    iface,
+                    device,
+                    sockets,
+                    ..
+                } = &mut *g;
+                sockets.get_mut::<tcp::Socket>(self.handle).close();
+                iface.poll(smol_now(self.stack.start), device, sockets);
             }
-        }
-        self.stack.poll_now();
-    }
-}
-
-impl Drop for TunTcpStream {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-/// 强制切断一条连接用的句柄 (用户在连接列表里点「断开」)。
-///
-/// 与 [`TunTcpStream::close`] 的优雅半关闭相反: 向客户端回 RST, 并丢弃发送缓冲里
-/// 尚未发出的数据。优雅关闭会把缓冲排空后才发 FIN, 读得慢的客户端因此还要再收
-/// 一阵数据才知道连接没了 —— 那不是「断开」该有的语义 (RFC 9293 §3.10.5 ABORT)。
-///
-/// 流在转发循环里被 `tokio::io::split` 拆进两个 future 之后就拿不到了, 所以在
-/// 拆分之前先取一个句柄留在外面。它与流共享 `alive`: 这里先置位, 流随后 drop
-/// 时的 `close()` 即成空操作, 不会在 RST 之后再补一个 FIN。
-pub struct TunTcpAbortHandle {
-    stack: Arc<TunStack>,
-    handle: SocketHandle,
-    alive: Arc<AtomicBool>,
-}
-
-impl TunTcpAbortHandle {
-    pub fn abort(&self) {
-        if !self.alive.swap(false, Ordering::Relaxed) {
-            return;
-        }
-        {
-            let mut g = lock_inner(&self.stack.inner);
-            if g.sockets.iter().any(|(h, _)| h == self.handle) {
-                g.sockets.get_mut::<tcp::Socket>(self.handle).abort();
-            }
-            let TunInner {
-                iface,
-                device,
-                sockets,
-                ..
-            } = &mut *g;
-            iface.poll(smol_now(std::time::Instant::now()), device, sockets);
         }
         self.stack.wake.notify_one();
     }
-}
 
-impl AsyncRead for TunTcpStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let mut total = 0;
-        let n = {
-            let mut g = lock_inner(&self.stack.inner);
-            if !g.sockets.iter().any(|(h, _)| h == self.handle) {
+    fn poll_read(&self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let mut g = lock_inner(&self.stack.inner);
+        let mut total = 0usize;
+        let done = {
+            if !self.is_current(&g) {
                 return Poll::Ready(Ok(())); // Socket 已释放，视为 EOF
             }
-            let sock = g.sockets.get_mut::<tcp::Socket>(self.handle);
+            let TunInner { sockets, .. } = &mut *g;
+            let sock = sockets.get_mut::<tcp::Socket>(self.handle);
             if sock.can_recv() {
                 let mut err = None;
                 while sock.can_recv() && buf.remaining() > 0 {
@@ -236,27 +116,34 @@ impl AsyncRead for TunTcpStream {
                 return Poll::Pending;
             }
         };
-        if let Some(n) = n {
-            if n > 0 {
-                self.stack.poll_now();
-            }
+        let polled = done.is_some_and(|n| n > 0);
+        if polled {
+            // **同一次持锁期间**驱动 smoltcp (生成 ACK/窗口更新等 IP 包),
+            // 不再二次抢锁调 poll_now()。
+            let TunInner {
+                iface,
+                device,
+                sockets,
+                ..
+            } = &mut *g;
+            iface.poll(smol_now(self.stack.start), device, sockets);
+        }
+        // 必须先释放锁再唤醒泵, 避免泵线程在另一核立即抢锁自旋/阻塞。
+        drop(g);
+        if polled {
+            self.stack.wake.notify_one();
         }
         Poll::Ready(Ok(()))
     }
-}
 
-impl AsyncWrite for TunTcpStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    fn poll_write(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let mut g = lock_inner(&self.stack.inner);
         let n = {
-            let mut g = lock_inner(&self.stack.inner);
-            if !g.sockets.iter().any(|(h, _)| h == self.handle) {
+            if !self.is_current(&g) {
                 return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
             }
-            let sock = g.sockets.get_mut::<tcp::Socket>(self.handle);
+            let TunInner { sockets, .. } = &mut *g;
+            let sock = sockets.get_mut::<tcp::Socket>(self.handle);
             if !sock.may_send() {
                 return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
             }
@@ -267,24 +154,332 @@ impl AsyncWrite for TunTcpStream {
             sock.send_slice(data)
                 .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("{e:?}")))?
         };
-        self.stack.poll_now();
+        if n > 0 {
+            // **同一次持锁期间**驱动 smoltcp 生成本次写入的 IP 包。
+            let TunInner {
+                iface,
+                device,
+                sockets,
+                ..
+            } = &mut *g;
+            iface.poll(smol_now(self.stack.start), device, sockets);
+        }
+        // 必须先释放锁再唤醒泵, 避免泵线程在另一核立即抢锁自旋/阻塞。
+        drop(g);
+        if n > 0 {
+            self.stack.wake.notify_one();
+        }
         Poll::Ready(Ok(n))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stack.poll_now();
+    fn poll_flush(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        {
+            let mut g = lock_inner(&self.stack.inner);
+            if self.is_current(&g) {
+                let TunInner {
+                    iface,
+                    device,
+                    sockets,
+                    ..
+                } = &mut *g;
+                iface.poll(smol_now(self.stack.start), device, sockets);
+            }
+        }
+        self.stack.wake.notify_one();
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        {
-            let mut g = lock_inner(&self.stack.inner);
-            if g.sockets.iter().any(|(h, _)| h == self.handle) {
-                g.sockets.get_mut::<tcp::Socket>(self.handle).close();
+    fn poll_shutdown(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.close();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for TunTcpInner {
+    fn drop(&mut self) {
+        // 读/写半程全部 drop 后才执行优雅 close, 保持原 RAII 语义。
+        self.close();
+    }
+}
+
+/// 一条已建立的 TCP 连接 (smoltcp 侧)。
+pub struct TunTcpStream {
+    inner: Arc<TunTcpInner>,
+    /// 缓存的源端 (src ip, src port) —— 对应客户端本地端口。
+    src: Option<(std::net::IpAddr, u16)>,
+    /// 缓存的目标 (dst ip, dst port) —— socket 建立后从 local_endpoint 取一次。
+    dst: Option<(std::net::IpAddr, u16)>,
+}
+
+impl TunTcpStream {
+    /// 从 catcher socket 构造; 等到 Established 才返回。
+    pub async fn from_catcher(stack: Arc<TunStack>, handle: SocketHandle) -> io::Result<Self> {
+        // 取预扫描时登记的连接代次 (O(1)): socket 已被回收则立即拒绝。
+        let conn_gen = {
+            let g = lock_inner(&stack.inner);
+            g.handle_gen
+                .get(&handle)
+                .copied()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionAborted, "连接已被清理"))?
+        };
+        let inner = Arc::new(TunTcpInner {
+            stack,
+            handle,
+            conn_gen,
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+        let stream = Self {
+            inner: Arc::clone(&inner),
+            src: None,
+            dst: None,
+        };
+        match tokio::time::timeout(CONNECT_TIMEOUT, stream.wait_established()).await {
+            Ok(r) => r?,
+            Err(_) => {
+                // 超时: stream 在此 drop, inner 引用计数归零时 close + remove, 不留残骸。
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "TCP 握手超时"));
             }
         }
-        self.stack.poll_now();
-        Poll::Ready(Ok(()))
+        Ok(stream)
+    }
+
+    async fn wait_established(&self) -> io::Result<()> {
+        std::future::poll_fn(|cx| {
+            let mut g = lock_inner(&self.inner.stack.inner);
+            if !self.inner.is_current(&g) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "连接已被清理",
+                )));
+            }
+            let TunInner { sockets, .. } = &mut *g;
+            let sock = sockets.get_mut::<tcp::Socket>(self.inner.handle);
+            match sock.state() {
+                tcp::State::Established => Poll::Ready(Ok(())),
+                tcp::State::Closed | tcp::State::TimeWait => Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "连接被拒绝/重置",
+                ))),
+                _ => {
+                    sock.register_recv_waker(cx.waker());
+                    sock.register_send_waker(cx.waker());
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+
+    /// 目标地址 (dst ip:port) —— 连接建立后调用。
+    pub fn destination(&mut self) -> Option<(std::net::IpAddr, u16)> {
+        if let Some(d) = self.dst {
+            return Some(d);
+        }
+        let g = lock_inner(&self.inner.stack.inner);
+        if !self.inner.is_current(&g) {
+            return None;
+        }
+        let sock = g.sockets.get::<tcp::Socket>(self.inner.handle);
+        let d = sock.local_endpoint().map(|ep| (ep.addr.into(), ep.port));
+        drop(g);
+        self.dst = d;
+        d
+    }
+
+    /// 源地址 (src ip:port) —— 连接建立后调用 (对应客户端本地端口与临时地址)。
+    pub fn source(&mut self) -> Option<(std::net::IpAddr, u16)> {
+        if let Some(s) = self.src {
+            return Some(s);
+        }
+        let g = lock_inner(&self.inner.stack.inner);
+        if !self.inner.is_current(&g) {
+            return None;
+        }
+        let sock = g.sockets.get::<tcp::Socket>(self.inner.handle);
+        let s = sock.remote_endpoint().map(|ep| (ep.addr.into(), ep.port));
+        drop(g);
+        self.src = s;
+        s
+    }
+
+    /// 取一个强制切断句柄, 见 [`TunTcpAbortHandle`]。
+    pub fn abort_handle(&self) -> TunTcpAbortHandle {
+        TunTcpAbortHandle {
+            stack: self.inner.stack.clone(),
+            handle: self.inner.handle,
+            conn_gen: self.inner.conn_gen,
+            alive: self.inner.alive.clone(),
+        }
+    }
+
+    /// 关闭连接并触发优雅半关闭 (由 sweep 延迟深度回收，杜绝向客户端回送 TCP RST)。
+    pub fn close(&self) {
+        self.inner.close();
+    }
+
+    /// 拆成互不阻塞的读/写半程: 两半程经 `Arc<TunTcpInner>` 共享连接状态,
+    /// 无额外 `tokio::sync::Mutex` (取代 `tokio::io::split` 的同连接读写互斥);
+    /// 全部半程 drop 后才优雅关闭 socket。
+    pub fn into_split(self) -> (TunTcpReadHalf, TunTcpWriteHalf) {
+        let inner = self.inner;
+        (
+            TunTcpReadHalf {
+                inner: Arc::clone(&inner),
+            },
+            TunTcpWriteHalf { inner },
+        )
+    }
+}
+
+/// 读半程: 实现 [`AsyncRead`], 与写半程共享连接状态, 读写互不阻塞。
+pub struct TunTcpReadHalf {
+    inner: Arc<TunTcpInner>,
+}
+
+impl AsyncRead for TunTcpReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.inner.poll_read(cx, buf)
+    }
+}
+
+/// 写半程: 实现 [`AsyncWrite`], 与读半程共享连接状态, 读写互不阻塞。
+pub struct TunTcpWriteHalf {
+    inner: Arc<TunTcpInner>,
+}
+
+impl AsyncWrite for TunTcpWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_write(cx, data)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_shutdown(cx)
+    }
+}
+
+impl AsyncRead for TunTcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.inner.poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TunTcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_write(cx, data)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_shutdown(cx)
+    }
+}
+
+/// 强制切断一条连接用的句柄 (用户在连接列表里点「断开」)。
+///
+/// 与 [`TunTcpStream::close`] 的优雅半关闭相反: 向客户端回 RST, 并丢弃发送缓冲里
+/// 尚未发出的数据。优雅关闭会把缓冲排空后才发 FIN, 读得慢的客户端因此还要再收
+/// 一阵数据才知道连接没了 —— 那不是「断开」该有的语义 (RFC 9293 §3.10.5 ABORT)。
+///
+/// 流在转发循环里被 [`TunTcpStream::into_split`] 拆进两个半程之后就拿不到了, 所以
+/// 在拆分之前先取一个句柄留在外面。它与流共享 `alive`: 这里先置位, 流随后 drop
+/// 时的优雅 `close()` 即成空操作, 不会在 RST 之后再补一个 FIN。
+#[derive(Clone)]
+pub struct TunTcpAbortHandle {
+    stack: Arc<TunStack>,
+    handle: SocketHandle,
+    conn_gen: u64,
+    alive: Arc<AtomicBool>,
+}
+
+impl TunTcpAbortHandle {
+    pub fn abort(&self) {
+        if !self.alive.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        {
+            let mut g = lock_inner(&self.stack.inner);
+            if handle_is_current(&g.handle_gen, self.handle, self.conn_gen) {
+                let TunInner {
+                    iface,
+                    device,
+                    sockets,
+                    ..
+                } = &mut *g;
+                sockets.get_mut::<tcp::Socket>(self.handle).abort();
+                // **同一次持锁期间**驱动 smoltcp 发出 RST, 释放锁后仅 notify 泵。
+                iface.poll(smol_now(self.stack.start), device, sockets);
+            }
+        }
+        self.stack.wake.notify_one();
+    }
+}
+
+/// 半关闭排空阶段的无进展空闲上限: 一侧关闭后继续排空另一侧时,
+/// 若连续该时长没有任何字节进展则放弃排空 (取代旧的 3s/2s 墙钟超时)。
+const HALF_CLOSE_DRAIN_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 服务端先正常关闭 (FIN/close_notify) 后的上行排空无进展上限:
+/// 浏览器/微信 Keep-Alive 池在服务端关连接后往往很久不回 FIN, 用 30s 会造成大量
+/// 512KB smoltcp socket 滞留; 3s 仍按字节进展续命, 活跃上传不中断, 空闲连接 3s 快收。
+const SERVER_CLOSED_UPLOAD_DRAIN_IDLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// IM/推送类应用长连接保活: 空闲超时触发前若后台溯源判定为 IM 应用,
+/// 把超时抬升到至少 900s, 防止微信/QQ/Telegram 等长连接被过早掐断
+/// (也防止被 zombie_decays 越缩越短)。
+fn effective_idle_timeout(current: std::time::Duration, is_im_app: bool) -> std::time::Duration {
+    if is_im_app {
+        current.max(std::time::Duration::from_secs(900))
+    } else {
+        current
+    }
+}
+
+/// 半关闭排空: 只要 `progress_counter` 仍在增长就持续等待 `fut` (按字节进展续命),
+/// 每个 `drain_idle` 窗口检查一次, 无进展才返回 `None` 放弃。
+async fn drain_while_progressing<F, T>(
+    fut: F,
+    progress_counter: &std::sync::atomic::AtomicU64,
+    drain_idle: std::time::Duration,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    let mut last = progress_counter.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        tokio::select! {
+            res = &mut fut => return Some(res),
+            _ = tokio::time::sleep(drain_idle) => {
+                let cur = progress_counter.load(std::sync::atomic::Ordering::Relaxed);
+                if cur == last {
+                    return None;
+                }
+                last = cur;
+            }
+        }
     }
 }
 
@@ -498,13 +693,20 @@ async fn relay_proxy(
         "PROXY",
         None,
     );
+    // 后台溯源解析出的 IM/推送应用身份: 用于把双向空闲超时抬升到至少 900s,
+    // 防止微信等长连接被过早掉断。
+    let is_im_app = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(s) = src {
         let s_ip = s.0;
         let s_port = s.1;
         let d_ip = dst.0;
         let d_port = dst.1;
+        let is_im_app_attr = is_im_app.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(pkg) = crate::attribution::resolve_package(6, s_ip, s_port, d_ip, d_port) {
+                if crate::attribution::is_im_or_push_package(&pkg) {
+                    is_im_app_attr.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 crate::monitor::update_conn_app(cid, pkg);
             }
         });
@@ -557,6 +759,10 @@ async fn relay_proxy(
         );
     }
 
+    // 有裸 fd (物理 TCP 隧道) 时上行读错误意味着连接被异常截断, 直接 shutdown 传输写方向
+    // (FIN) 告知对端截断; 无裸 fd (嵌套隧道) 无法 fd 级 shutdown, 仍走 close_notify。
+    let has_physical_fd = active_fd.is_some();
+
     let pool_opt = stack
         .engine()
         .outbounds
@@ -574,7 +780,9 @@ async fn relay_proxy(
         .map(|(fd, p)| p.active_fd_guard(fd));
 
     let local_abort = stream.abort_handle();
-    let (mut local_rd, mut local_wr) = tokio::io::split(stream);
+    // into_split: 读/写半程共享 Arc<TunTcpInner>, 无额外锁且不互斥
+    // (取代 tokio::io::split 的同连接读写互斥)。
+    let (mut local_rd, mut local_wr) = stream.into_split();
 
     let start_time = std::time::Instant::now();
     let effective_ip = if crate::direct::is_fake_ip(dst.0) {
@@ -596,6 +804,7 @@ async fn relay_proxy(
     let req_counter_up = request_count.clone();
     let srv_flag_up = server_has_downloaded.clone();
     let last_act_up = last_active.clone();
+    let is_im_flag_up = is_im_app.clone();
     let upload = async move {
         let mut up_bytes: u64 = 0;
         let mut timed_out = false;
@@ -625,6 +834,10 @@ async fn relay_proxy(
                             true,
                             None,
                         );
+                        timeout_dur = effective_idle_timeout(
+                            timeout_dur,
+                            is_im_flag_up.load(std::sync::atomic::Ordering::Relaxed),
+                        );
                     }
                     up_bytes += n as u64;
                     up_atomic.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -638,10 +851,20 @@ async fn relay_proxy(
                     }
                 }
                 Ok(Err(_)) => {
-                    let _ = tun_writer.send_close_notify().await;
+                    // 异常截断: 有物理 fd 时直接关传输写方向 (FIN) 让对端判截断,
+                    // 而非伪造正常结束 (close_notify 语义是"完整收尾")。
+                    if has_physical_fd {
+                        let _ = tun_writer.shutdown_transport().await;
+                    } else {
+                        let _ = tun_writer.send_close_notify().await;
+                    }
                     break;
                 }
                 Err(_) => {
+                    timeout_dur = effective_idle_timeout(
+                        timeout_dur,
+                        is_im_flag_up.load(std::sync::atomic::Ordering::Relaxed),
+                    );
                     let now = crate::tun::adaptive_idle::unix_now_secs();
                     let last = last_act_up.load(std::sync::atomic::Ordering::Relaxed);
                     if now.saturating_sub(last) < timeout_dur.as_secs() {
@@ -664,9 +887,12 @@ async fn relay_proxy(
     let down_atomic = conn_down.clone();
     let srv_flag_down = server_has_downloaded.clone();
     let last_act_down = last_active.clone();
+    let local_abort_down = local_abort.clone();
+    let is_im_flag_down = is_im_app.clone();
     let download = async move {
         let mut down_bytes: u64 = 0;
         let mut timed_out = false;
+        let mut aborted = false;
         let mut timeout_dur = crate::tun::adaptive_idle::compute_adaptive_timeout(
             effective_ip,
             dst_port,
@@ -687,6 +913,10 @@ async fn relay_proxy(
                             true,
                             None,
                         );
+                        timeout_dur = effective_idle_timeout(
+                            timeout_dur,
+                            is_im_flag_down.load(std::sync::atomic::Ordering::Relaxed),
+                        );
                     }
                     down_bytes += n as u64;
                     down_atomic.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -697,8 +927,23 @@ async fn relay_proxy(
                     srv_flag_down.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(Ok(None)) => break, // 对端正常 close_notify
-                Ok(Err(_)) => break,
+                Ok(Err(e)) => {
+                    // 含 0x18 PeerTargetUnreachable / 裸 EOF-RST / 解密失败: 一律视为异常截断,
+                    // 循环外改走 abort() 回 RST 快速失败 (不再优雅 shutdown 补 FIN)。
+                    if let Some(reason) = crate::crypto::aead::target_unreachable_reason(&e) {
+                        debug!(
+                            "[TUN-TCP] 服务端报告目标不可达 {}:{} (reason={:#04x}), 回送 RST 快速失败",
+                            dst.0, dst.1, reason
+                        );
+                    }
+                    aborted = true;
+                    break;
+                }
                 Err(_) => {
+                    timeout_dur = effective_idle_timeout(
+                        timeout_dur,
+                        is_im_flag_down.load(std::sync::atomic::Ordering::Relaxed),
+                    );
                     let now = crate::tun::adaptive_idle::unix_now_secs();
                     let last = last_act_down.load(std::sync::atomic::Ordering::Relaxed);
                     if now.saturating_sub(last) < timeout_dur.as_secs() {
@@ -714,8 +959,14 @@ async fn relay_proxy(
                 }
             }
         }
-        let _ = local_wr.shutdown().await;
-        (down_bytes, timed_out)
+        if aborted {
+            // 异常截断: abort() 向客户端回 RST; 此时不得再 shutdown() 补发 FIN
+            // (RST 之后再 FIN 会被对端判为残留/乱序)。
+            local_abort_down.abort();
+        } else {
+            let _ = local_wr.shutdown().await;
+        }
+        (down_bytes, timed_out, aborted)
     };
 
     tokio::pin!(upload);
@@ -733,23 +984,38 @@ async fn relay_proxy(
         (u, u_timeout) = &mut upload => {
             up = u;
             if u_timeout {
+                // 双向共享 last_active 已达空闲超时: 不再排空续命, 直接结束释放连接,
+                // 避免 IdleTimeout 误排空造成 smoltcp socket 僵尸堆积。
                 close_reason = crate::tun::adaptive_idle::CloseReason::IdleTimeout;
             } else {
                 close_reason = crate::tun::adaptive_idle::CloseReason::ClientClosed;
-            }
-            if let Ok((d, _)) = tokio::time::timeout(std::time::Duration::from_secs(3), &mut download).await {
-                down = d;
+                // 客户端先 FIN: 服务端可能仍在慢响应下载, 按 30s 无进展上限排空下行。
+                if let Some((d, _, _)) =
+                    drain_while_progressing(&mut download, &conn_down, HALF_CLOSE_DRAIN_IDLE).await
+                {
+                    down = d;
+                }
             }
         }
-        (d, d_timeout) = &mut download => {
+        (d, d_timeout, d_aborted) = &mut download => {
             down = d;
             if d_timeout {
                 close_reason = crate::tun::adaptive_idle::CloseReason::IdleTimeout;
             } else {
                 close_reason = crate::tun::adaptive_idle::CloseReason::ServerClosed;
             }
-            if let Ok((u, _)) = tokio::time::timeout(std::time::Duration::from_secs(2), &mut upload).await {
-                up = u;
+            // 空闲超时或异常截断 (已回送 RST): 不再排空, 直接结束;
+            // 仅服务端正常 close_notify 时, 按 3s 短上限排空剩余上行请求。
+            if !d_aborted && !d_timeout {
+                if let Some((u, _)) = drain_while_progressing(
+                    &mut upload,
+                    &conn_up,
+                    SERVER_CLOSED_UPLOAD_DRAIN_IDLE,
+                )
+                .await
+                {
+                    up = u;
+                }
             }
         }
     }
@@ -995,13 +1261,20 @@ async fn relay_direct(
         "DIRECT",
         None,
     );
+    // 后台溯源解析出的 IM/推送应用身份: 用于把双向空闲超时抬升到至少 900s,
+    // 防止微信等长连接被过早掉断。
+    let is_im_app = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(s) = src {
         let s_ip = s.0;
         let s_port = s.1;
         let d_ip = dst.0;
         let d_port = dst.1;
+        let is_im_app_attr = is_im_app.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(pkg) = crate::attribution::resolve_package(6, s_ip, s_port, d_ip, d_port) {
+                if crate::attribution::is_im_or_push_package(&pkg) {
+                    is_im_app_attr.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 crate::monitor::update_conn_app(cid, pkg);
             }
         });
@@ -1140,10 +1413,9 @@ async fn relay_direct(
     }
 
     // 双向转发 (smoltcp 侧 TunTcpStream ↔ 真实 socket)
-    let mut local = stream;
-    let local_abort = local.abort_handle();
-    let (mut lr, mut lw) = tokio::io::split(&mut local);
-    let (mut rr, mut rw) = remote.split();
+    let local_abort = stream.abort_handle();
+    let (mut lr, mut lw) = stream.into_split();
+    let (mut rr, mut rw) = remote.into_split();
     let start_time = std::time::Instant::now();
     let dom_ref = direct_domain.as_deref();
     let dst_port = dst.1;
@@ -1159,6 +1431,7 @@ async fn relay_direct(
     let req_counter_to = request_count.clone();
     let srv_flag_to = server_has_downloaded.clone();
     let last_act_to = last_active.clone();
+    let is_im_flag_to = is_im_app.clone();
     let to_tunnel = async move {
         let mut up_bytes: u64 = 0;
         let mut timed_out = false;
@@ -1172,7 +1445,11 @@ async fn relay_direct(
         );
         loop {
             match tokio::time::timeout(timeout_dur, lr.read(&mut buf)).await {
-                Ok(Ok(0)) => break,
+                // 客户端 FIN (半关闭): 透传 shutdown 写半程, 让真实服务端读到完整结束。
+                Ok(Ok(0)) => {
+                    let _ = rw.shutdown().await;
+                    break;
+                }
                 Ok(Ok(n)) => {
                     if rw.write_all(&buf[..n]).await.is_err() {
                         break;
@@ -1184,6 +1461,10 @@ async fn relay_direct(
                             dom_ref,
                             true,
                             None,
+                        );
+                        timeout_dur = effective_idle_timeout(
+                            timeout_dur,
+                            is_im_flag_to.load(std::sync::atomic::Ordering::Relaxed),
                         );
                     }
                     up_bytes += n as u64;
@@ -1200,6 +1481,10 @@ async fn relay_direct(
                 }
                 Ok(Err(_)) => break,
                 Err(_) => {
+                    timeout_dur = effective_idle_timeout(
+                        timeout_dur,
+                        is_im_flag_to.load(std::sync::atomic::Ordering::Relaxed),
+                    );
                     let now = crate::tun::adaptive_idle::unix_now_secs();
                     let last = last_act_to.load(std::sync::atomic::Ordering::Relaxed);
                     if now.saturating_sub(last) < timeout_dur.as_secs() {
@@ -1215,6 +1500,7 @@ async fn relay_direct(
     let down_atomic = conn_down.clone();
     let srv_flag_from = server_has_downloaded.clone();
     let last_act_from = last_active.clone();
+    let is_im_flag_from = is_im_app.clone();
     let from_tunnel = async move {
         let mut down_bytes: u64 = 0;
         let mut timed_out = false;
@@ -1228,9 +1514,23 @@ async fn relay_direct(
         );
         loop {
             match tokio::time::timeout(timeout_dur, rr.read(&mut buf)).await {
-                Ok(Ok(0)) => break,
+                // 远端 FIN (半关闭): 透传 shutdown 写半程, 让客户端读到完整结束。
+                Ok(Ok(0)) => {
+                    let _ = lw.shutdown().await;
+                    break;
+                }
                 Ok(Ok(n)) => {
-                    if lw.write_all(&buf[..n]).await.is_err() {
+                    // 远端 greedy 合批: 当前帧读完立刻 try_read 续取, 直到 buf 满或
+                    // WouldBlock/0/Err, 多个小帧合并为一次 write_all, 减少 smoltcp 侧唤醒。
+                    let mut total = n;
+                    while total < buf.len() {
+                        match rr.try_read(&mut buf[total..]) {
+                            Ok(0) => break,
+                            Ok(m) => total += m,
+                            Err(_) => break, // WouldBlock 等: 暂无更多数据
+                        }
+                    }
+                    if lw.write_all(&buf[..total]).await.is_err() {
                         break;
                     }
                     if down_bytes == 0 {
@@ -1243,10 +1543,14 @@ async fn relay_direct(
                             true,
                             None,
                         );
+                        timeout_dur = effective_idle_timeout(
+                            timeout_dur,
+                            is_im_flag_from.load(std::sync::atomic::Ordering::Relaxed),
+                        );
                     }
-                    down_bytes += n as u64;
-                    down_atomic.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                    crate::monitor::add_down(n as u64);
+                    down_bytes += total as u64;
+                    down_atomic.fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
+                    crate::monitor::add_down(total as u64);
                     last_act_from.store(
                         crate::tun::adaptive_idle::unix_now_secs(),
                         std::sync::atomic::Ordering::Relaxed,
@@ -1255,6 +1559,10 @@ async fn relay_direct(
                 }
                 Ok(Err(_)) => break,
                 Err(_) => {
+                    timeout_dur = effective_idle_timeout(
+                        timeout_dur,
+                        is_im_flag_from.load(std::sync::atomic::Ordering::Relaxed),
+                    );
                     let now = crate::tun::adaptive_idle::unix_now_secs();
                     let last = last_act_from.load(std::sync::atomic::Ordering::Relaxed);
                     if now.saturating_sub(last) < timeout_dur.as_secs() {
@@ -1282,23 +1590,33 @@ async fn relay_direct(
         (u, u_timeout) = &mut to_tunnel => {
             up = u;
             if u_timeout {
+                // 双向共享 last_active 已达空闲超时: 不再排空续命, 直接结束释放连接。
                 close_reason = crate::tun::adaptive_idle::CloseReason::IdleTimeout;
             } else {
                 close_reason = crate::tun::adaptive_idle::CloseReason::ClientClosed;
-            }
-            if let Ok((d, _)) = tokio::time::timeout(std::time::Duration::from_secs(3), &mut from_tunnel).await {
-                down = d;
+                // 客户端先 FIN: 服务端可能仍在慢响应, 按 30s 无进展上限排空下行。
+                if let Some((d, _)) =
+                    drain_while_progressing(&mut from_tunnel, &conn_down, HALF_CLOSE_DRAIN_IDLE)
+                        .await
+                {
+                    down = d;
+                }
             }
         }
         (d, d_timeout) = &mut from_tunnel => {
             down = d;
             if d_timeout {
+                // 空闲超时: 不再排空续命, 直接结束。
                 close_reason = crate::tun::adaptive_idle::CloseReason::IdleTimeout;
             } else {
                 close_reason = crate::tun::adaptive_idle::CloseReason::ServerClosed;
-            }
-            if let Ok((u, _)) = tokio::time::timeout(std::time::Duration::from_secs(2), &mut to_tunnel).await {
-                up = u;
+                // 服务端正常关闭 (FIN): 按 3s 短上限排空剩余上行, 快收空闲连接。
+                if let Some((u, _)) =
+                    drain_while_progressing(&mut to_tunnel, &conn_up, SERVER_CLOSED_UPLOAD_DRAIN_IDLE)
+                        .await
+                {
+                    up = u;
+                }
             }
         }
     }
@@ -1500,6 +1818,85 @@ mod tests {
         assert_eq!(
             resolve_direct_target("tplogin.cn", crate::direct::DecisionSource::Lan).await,
             DirectTarget::RouterIp(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
+        );
+    }
+
+    /// 半关闭续命防线 1: 只要进度计数器持续增长, 即使总时长超过 drain_idle 也继续排空 (Some)。
+    #[tokio::test]
+    async fn test_drain_while_progressing_extends_on_progress() {
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let fut = async {
+            // 每 15ms 推进一次, 总时长 (75ms) 超过 drain_idle (40ms): 每次检查都能看到新字节。
+            for _ in 0..5 {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            "done"
+        };
+        let res =
+            drain_while_progressing(fut, &counter, std::time::Duration::from_millis(40)).await;
+        assert_eq!(res, Some("done"));
+    }
+
+    /// 半关闭续命防线 2: 零进展熬满整个 drain_idle → 放弃排空 (None)。
+    #[tokio::test]
+    async fn test_drain_while_progressing_gives_up_without_progress() {
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let res = drain_while_progressing(
+            std::future::pending::<&str>(),
+            &counter,
+            std::time::Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(res, None);
+    }
+
+    /// 半关闭续命防线 3: future 立即完成 → 立刻 Some, 不等待任何空闲窗口。
+    #[tokio::test]
+    async fn test_drain_while_progressing_immediate_completion() {
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let res = drain_while_progressing(
+            async { 42u64 },
+            &counter,
+            std::time::Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(res, Some(42));
+    }
+
+    /// IM 长连接保活防线: 非 IM 应用保持原超时, IM 应用抬升至至少 900s。
+    #[test]
+    fn test_effective_idle_timeout_upgrades_im_app() {
+        // 非 IM 应用: 原值保持不变 (如 15s / 30s)
+        assert_eq!(
+            effective_idle_timeout(std::time::Duration::from_secs(15), false),
+            std::time::Duration::from_secs(15)
+        );
+        assert_eq!(
+            effective_idle_timeout(std::time::Duration::from_secs(30), false),
+            std::time::Duration::from_secs(30)
+        );
+        // IM 应用: 抬升至至少 900s
+        assert_eq!(
+            effective_idle_timeout(std::time::Duration::from_secs(15), true),
+            std::time::Duration::from_secs(900)
+        );
+        assert_eq!(
+            effective_idle_timeout(std::time::Duration::from_secs(30), true),
+            std::time::Duration::from_secs(900)
+        );
+        // 原本已 >= 900s 则保持不变
+        let long = std::time::Duration::from_secs(1200);
+        assert_eq!(effective_idle_timeout(long, true), long);
+    }
+
+    /// 僵尸连接防线: 服务端先关后的上行排空上限必须短于半关闭排空上限 (3s < 30s)。
+    #[test]
+    fn test_server_closed_upload_drain_idle_shorter_than_half_close() {
+        assert!(SERVER_CLOSED_UPLOAD_DRAIN_IDLE < HALF_CLOSE_DRAIN_IDLE);
+        assert_eq!(
+            SERVER_CLOSED_UPLOAD_DRAIN_IDLE,
+            std::time::Duration::from_secs(3)
         );
     }
 }

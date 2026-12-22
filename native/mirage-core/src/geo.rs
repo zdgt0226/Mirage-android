@@ -89,6 +89,94 @@ pub enum IpCidr {
     V6(Ipv6Cidr),
 }
 
+/// GeoIP IPv4 匹配器: CIDR 列表 → 排序合并后的闭区间 + 二分查找 (O(log N), 取代逐 CIDR 线性扫描)。
+#[derive(Debug, Clone, Default)]
+pub struct GeoIpV4Matcher {
+    pub count: usize,
+    pub ranges: Vec<(u32, u32)>,
+}
+
+impl GeoIpV4Matcher {
+    /// CIDR 列表 → 闭区间排序后合并重叠/相邻区间 (相邻判定: next_start <= cur_end + 1)。
+    pub fn from_cidrs(cidrs: Vec<Ipv4Cidr>) -> Self {
+        let count = cidrs.len();
+        let mut ranges: Vec<(u32, u32)> = cidrs
+            .into_iter()
+            .map(|c| {
+                if c.prefix == 0 {
+                    (0, u32::MAX)
+                } else {
+                    (c.net, c.net | !c.mask)
+                }
+            })
+            .collect();
+        ranges.sort();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(cur) if start <= cur.1.saturating_add(1) => {
+                    cur.1 = cur.1.max(end);
+                }
+                _ => merged.push((start, end)),
+            }
+        }
+        Self {
+            count,
+            ranges: merged,
+        }
+    }
+
+    /// 二分查找: 最后一个 start <= ip 的区间是否覆盖 ip。
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        let ip_u = u32::from(ip);
+        let idx = self.ranges.partition_point(|&(start, _)| start <= ip_u);
+        idx > 0 && ip_u <= self.ranges[idx - 1].1
+    }
+}
+
+/// GeoIP IPv6 匹配器: 同 [`GeoIpV4Matcher`], u128 区间版。
+#[derive(Debug, Clone, Default)]
+pub struct GeoIpV6Matcher {
+    pub count: usize,
+    pub ranges: Vec<(u128, u128)>,
+}
+
+impl GeoIpV6Matcher {
+    pub fn from_cidrs(cidrs: Vec<Ipv6Cidr>) -> Self {
+        let count = cidrs.len();
+        let mut ranges: Vec<(u128, u128)> = cidrs
+            .into_iter()
+            .map(|c| {
+                if c.prefix == 0 {
+                    (0, u128::MAX)
+                } else {
+                    (c.net, c.net | !c.mask)
+                }
+            })
+            .collect();
+        ranges.sort();
+        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(cur) if start <= cur.1.saturating_add(1) => {
+                    cur.1 = cur.1.max(end);
+                }
+                _ => merged.push((start, end)),
+            }
+        }
+        Self {
+            count,
+            ranges: merged,
+        }
+    }
+
+    pub fn contains(&self, ip: std::net::Ipv6Addr) -> bool {
+        let ip_u = u128::from(ip);
+        let idx = self.ranges.partition_point(|&(start, _)| start <= ip_u);
+        idx > 0 && ip_u <= self.ranges[idx - 1].1
+    }
+}
+
 /// GeoSite 快速哈希索引匹配器 (将 O(N) 线性搜索优化为 O(1) 哈希查询)
 #[derive(Debug, Clone, Default)]
 pub struct GeoSiteMatcher {
@@ -153,10 +241,10 @@ impl GeoSiteMatcher {
 pub struct GeoStore {
     /// geosite: tag (大写, 如 "CN", "GOOGLE", "CATEGORY-ADS-ALL") -> 哈希索引匹配器
     pub sites: HashMap<String, GeoSiteMatcher>,
-    /// geoip: code (大写, 如 "CN", "TELEGRAM", "PRIVATE") -> IPv4 网段列表
-    pub ip_v4: HashMap<String, Vec<Ipv4Cidr>>,
-    /// geoip: code (大写, 如 "CN", "TELEGRAM", "PRIVATE") -> IPv6 网段列表
-    pub ip_v6: HashMap<String, Vec<Ipv6Cidr>>,
+    /// geoip: code (大写, 如 "CN", "TELEGRAM", "PRIVATE") -> IPv4 合并区间匹配器
+    pub ip_v4: HashMap<String, GeoIpV4Matcher>,
+    /// geoip: code (大写, 如 "CN", "TELEGRAM", "PRIVATE") -> IPv6 合并区间匹配器
+    pub ip_v6: HashMap<String, GeoIpV6Matcher>,
     pub geosite_path: String,
     pub geoip_path: String,
 }
@@ -185,21 +273,13 @@ impl GeoStore {
         }
         match ip {
             IpAddr::V4(v4) => {
-                if let Some(list) = self.ip_v4.get(&code_upper) {
-                    for cidr in list {
-                        if cidr.contains(v4) {
-                            return true;
-                        }
-                    }
+                if let Some(matcher) = self.ip_v4.get(&code_upper) {
+                    return matcher.contains(v4);
                 }
             }
             IpAddr::V6(v6) => {
-                if let Some(list) = self.ip_v6.get(&code_upper) {
-                    for cidr in list {
-                        if cidr.contains(v6) {
-                            return true;
-                        }
-                    }
+                if let Some(matcher) = self.ip_v6.get(&code_upper) {
+                    return matcher.contains(v6);
                 }
             }
         }
@@ -614,9 +694,15 @@ pub fn load_geo_files(geosite_path: &str, geoip_path: &str) -> (usize, usize) {
     if !geoip_path.is_empty() && Path::new(geoip_path).exists() {
         match std::fs::read(geoip_path) {
             Ok(bytes) => {
-                let res = parse_geoip_file(&bytes);
-                ip_v4_map = res.0;
-                ip_v6_map = res.1;
+                let (v4_raw, v6_raw) = parse_geoip_file(&bytes);
+                ip_v4_map = v4_raw
+                    .into_iter()
+                    .map(|(code, cidrs)| (code, GeoIpV4Matcher::from_cidrs(cidrs)))
+                    .collect();
+                ip_v6_map = v6_raw
+                    .into_iter()
+                    .map(|(code, cidrs)| (code, GeoIpV6Matcher::from_cidrs(cidrs)))
+                    .collect();
                 info!(
                     "[GEO] 成功加载 geoip.dat ({} IPv4 codes, {} IPv6 codes, 路径: {})",
                     ip_v4_map.len(),
@@ -699,10 +785,10 @@ pub fn get_geo_tags_detail_json() -> String {
     let mut ip_details: Vec<serde_json::Value> = g
         .ip_v4
         .iter()
-        .map(|(code, entries)| {
+        .map(|(code, matcher)| {
             serde_json::json!({
                 "code": code,
-                "count": entries.len(),
+                "count": matcher.count,
             })
         })
         .collect();
@@ -722,4 +808,137 @@ pub fn get_geo_tags_detail_json() -> String {
         "geoip_path": g.geoip_path,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v4(ip: &str, prefix: u8) -> Ipv4Cidr {
+        Ipv4Cidr::new(ip.parse().unwrap(), prefix)
+    }
+
+    fn v6(ip: &str, prefix: u8) -> Ipv6Cidr {
+        Ipv6Cidr::new(ip.parse().unwrap(), prefix)
+    }
+
+    /// 嵌套重叠网段: 10.1.1.0/24 被 10.0.0.0/8 覆盖, 合并后只剩 1 条区间。
+    #[test]
+    fn v4_nested_overlap_merged() {
+        let m = GeoIpV4Matcher::from_cidrs(vec![v4("10.0.0.0", 8), v4("10.1.1.0", 24)]);
+        assert_eq!(m.count, 2, "count 保留原始 CIDR 条数");
+        assert_eq!(m.ranges.len(), 1, "嵌套区间必须合并为 1 条");
+        assert_eq!(
+            m.ranges[0],
+            (
+                u32::from(Ipv4Addr::new(10, 0, 0, 0)),
+                u32::from(Ipv4Addr::new(10, 255, 255, 255))
+            )
+        );
+        assert!(
+            m.contains("10.2.0.1".parse().unwrap()),
+            "大区间内 IP 必须命中"
+        );
+        assert!(
+            m.contains("10.1.1.5".parse().unwrap()),
+            "子网内 IP 必须命中"
+        );
+        assert!(
+            !m.contains("198.51.100.1".parse().unwrap()),
+            "集合外不得误命中"
+        );
+    }
+
+    /// 相邻网段合并: 192.0.2.0/25 + 192.0.2.128/25 → 1 条覆盖整个 /24。
+    #[test]
+    fn v4_adjacent_ranges_merge() {
+        let m = GeoIpV4Matcher::from_cidrs(vec![v4("192.0.2.0", 25), v4("192.0.2.128", 25)]);
+        assert_eq!(m.ranges.len(), 1, "相邻 /25 必须合并为 1 条");
+        assert_eq!(
+            m.ranges[0],
+            (
+                u32::from(Ipv4Addr::new(192, 0, 2, 0)),
+                u32::from(Ipv4Addr::new(192, 0, 2, 255))
+            )
+        );
+        assert!(m.contains("192.0.2.0".parse().unwrap()));
+        assert!(m.contains("192.0.2.127".parse().unwrap()));
+        assert!(m.contains("192.0.2.128".parse().unwrap()));
+        assert!(m.contains("192.0.2.255".parse().unwrap()));
+        assert!(
+            !m.contains("203.0.113.1".parse().unwrap()),
+            "集合外不得命中"
+        );
+    }
+
+    /// 极值边界: /0 覆盖全空间; /32 单主机; 二分查找不得越界。
+    #[test]
+    fn v4_edge_prefixes() {
+        // /0: 上下界与任意中间地址均命中。
+        let zero = GeoIpV4Matcher::from_cidrs(vec![v4("0.0.0.0", 0)]);
+        assert!(zero.contains("0.0.0.0".parse().unwrap()), "/0 下界必须命中");
+        assert!(
+            zero.contains("255.255.255.255".parse().unwrap()),
+            "/0 上界必须命中"
+        );
+        assert!(
+            zero.contains("203.0.113.8".parse().unwrap()),
+            "/0 内任意地址必须命中"
+        );
+
+        // /32: 单主机, 相邻地址不得误命中。
+        let host = GeoIpV4Matcher::from_cidrs(vec![v4("203.0.113.7", 32)]);
+        assert!(
+            host.contains("203.0.113.7".parse().unwrap()),
+            "/32 主机位必须命中"
+        );
+        assert!(
+            !host.contains("203.0.113.6".parse().unwrap()),
+            "/32 前一地址不得命中"
+        );
+        assert!(
+            !host.contains("203.0.113.8".parse().unwrap()),
+            "/32 后一地址不得命中"
+        );
+    }
+
+    /// IPv6: 嵌套合并 + /0 与 /128 极值边界。
+    #[test]
+    fn v6_nested_and_edge_boundaries() {
+        let m = GeoIpV6Matcher::from_cidrs(vec![v6("2001:db8::", 32), v6("2001:db8:1::", 48)]);
+        assert_eq!(m.count, 2);
+        assert_eq!(m.ranges.len(), 1, "嵌套 v6 区间必须合并");
+        // 合并后必须恰好是 2001:db8::/32 (不被外层放大, 也不被内层截断)
+        assert_eq!(
+            m.ranges[0],
+            (
+                u128::from("2001:db8::".parse::<std::net::Ipv6Addr>().unwrap()),
+                u128::from(
+                    "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
+                        .parse::<std::net::Ipv6Addr>()
+                        .unwrap()
+                ),
+            )
+        );
+        assert!(m.contains("2001:db8::1".parse().unwrap()));
+        assert!(m.contains("2001:db8:1::ffff".parse().unwrap()));
+        assert!(
+            m.contains(
+                "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+            ),
+            "/32 上界地址必须命中"
+        );
+
+        let e = GeoIpV6Matcher::from_cidrs(vec![
+            v6("::", 0),
+            v6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 128),
+        ]);
+        assert!(e.contains("::".parse().unwrap()), "/0 下界必须命中");
+        assert!(
+            e.contains("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()),
+            "/128 上界必须命中"
+        );
+    }
 }

@@ -43,12 +43,16 @@ fn remote_dns_server() -> &'static StdMutex<std::net::IpAddr> {
 pub const DNS_RESPONSE_TTL: u32 = 1;
 const CACHE_TTL: Duration = Duration::from_secs(1800);
 
-/// 设置国内直连 DNS
+/// 设置国内直连 DNS (幂等: IP 未变化时直接返回, 不清缓存、不打日志)
 pub fn set_direct_dns(ip: std::net::Ipv4Addr) {
     let mut s = direct_dns_server()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if *s == ip {
+        return;
+    }
     *s = ip;
+    drop(s);
     clear_direct_cache();
     tracing::info!("[TUN-DNS] 国内直连 DNS 设置为: {}", ip);
 }
@@ -59,11 +63,14 @@ pub fn get_direct_dns() -> std::net::Ipv4Addr {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// 设置国外远程 DNS
+/// 设置国外远程 DNS (幂等: IP 未变化时直接返回, 不打日志)
 pub fn set_remote_dns(ip: std::net::IpAddr) {
     let mut s = remote_dns_server()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if *s == ip {
+        return;
+    }
     *s = ip;
     tracing::info!("[TUN-DNS] 国外远程 DNS 设置为: {}", ip);
 }
@@ -434,8 +441,9 @@ fn build_response(
         resp.extend_from_slice(&[0xC0, 0x0C]);
         resp.extend_from_slice(&qtype.to_be_bytes());
         resp.extend_from_slice(&[0, 1]); // IN
-                                         // 统一使用 60s TTL，降低客户端 DNS 轮询负载与耗电；重连/启停时由 FakeIpMapper 重置机制兜底
-        resp.extend_from_slice(&DNS_RESPONSE_TTL.to_be_bytes()); // TTL = 60s
+                                         // Fake-IP 应答采用 DNS_RESPONSE_TTL (1s) 极短 TTL: 用户断开 VPN 后系统及各 App
+                                         // 的 DNS 缓存 1 秒内失效并回落真实网络 DNS, 彻底杜绝 Fake-IP 污染 (Surge/Clash 标准)
+        resp.extend_from_slice(&DNS_RESPONSE_TTL.to_be_bytes()); // TTL = 1s (DNS_RESPONSE_TTL)
         resp.extend_from_slice(&[0, 4]);
         resp.extend_from_slice(&ip);
     }
@@ -750,6 +758,50 @@ mod tests {
         // rcode=0 时 flags 应为 0x8180 (NOERROR)
         let ok = build_response(&query, "example.com", 1, None, 12 + qname_end + 4, 0).unwrap();
         assert_eq!(ok[3], 0x80, "NOERROR");
+    }
+
+    #[test]
+    fn test_set_dns_idempotent() {
+        let _guard = crate::direct::acquire_test_guard();
+
+        // 记录原值, 测试结束后恢复, 避免污染依赖默认 DNS 的其他测试
+        let orig_direct = get_direct_dns();
+        let orig_remote = get_remote_dns();
+
+        // RFC 5737 TEST-NET-2 保留地址 (198.51.100.0/24)
+        let ip_a = std::net::Ipv4Addr::new(198, 51, 100, 1);
+        let ip_b = std::net::Ipv4Addr::new(198, 51, 100, 2);
+
+        // 1. 同 IP 重复 set_direct_dns: 幂等, 绝不清空既有 direct_cache
+        set_direct_dns(ip_a);
+        insert_direct_cache("idempotent.example.com".to_string(), ip_a, true);
+        set_direct_dns(ip_a);
+        assert!(
+            direct_dns_lookup("idempotent.example.com").is_some(),
+            "同 IP 调用 set_direct_dns 不得清空 direct_cache"
+        );
+
+        // 2. 换 IP 调用 set_direct_dns: 清空缓存并更新
+        set_direct_dns(ip_b);
+        assert!(
+            direct_dns_lookup("idempotent.example.com").is_none(),
+            "更换直连 DNS IP 必须清空 direct_cache"
+        );
+        assert_eq!(get_direct_dns(), ip_b);
+
+        // 3. 同 IP 调用 set_remote_dns 幂等, 换 IP 正常更新
+        let remote_a = std::net::IpAddr::V4(ip_a);
+        let remote_b = std::net::IpAddr::V4(ip_b);
+        set_remote_dns(remote_a);
+        set_remote_dns(remote_a);
+        assert_eq!(get_remote_dns(), remote_a);
+        set_remote_dns(remote_b);
+        assert_eq!(get_remote_dns(), remote_b);
+
+        // 恢复原 DNS 设置并清空缓存
+        set_direct_dns(orig_direct);
+        set_remote_dns(orig_remote);
+        clear_direct_cache();
     }
 
     #[test]
