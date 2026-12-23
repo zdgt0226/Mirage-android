@@ -34,7 +34,7 @@ data class CoreInfo(
         const val BUILTIN_ID = "builtin"
 
         // i18n-exempt: 同上, builtin() 的这几个字段是持久化标识而非界面文案
-        fun builtin(version: String = "v0.10.4 (内置)"): CoreInfo {
+        fun builtin(version: String = "Mirage-rs v0.17.12 (内置)"): CoreInfo {
             return CoreInfo(
                 id = BUILTIN_ID,
                 name = "内置默认内核", // i18n-exempt

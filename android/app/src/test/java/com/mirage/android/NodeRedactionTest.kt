@@ -3,6 +3,7 @@ package com.mirage.android
 import com.mirage.android.data.model.Node
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -97,5 +98,86 @@ class NodeRedactionTest {
         val testUri = "mirage://pw@192.0.2.1:8443?sni=example.com#My%20Node"
         assertEquals("My Node", Node.defaultName(testUri))
         assertEquals("example.com", Node(testUri).sni)
+    }
+
+    @Test
+    fun `pfs 参数解析大小写不敏感且剥离 fragment`() {
+        fun nodeWith(pfsParam: String) =
+            Node("mirage://$pw@203.0.113.7:8443?sni=example.com&$pfsParam")
+        assertTrue(nodeWith("pfs=1").pfs)
+        assertTrue(nodeWith("pfs=true").pfs)
+        assertTrue(nodeWith("pfs=TRUE").pfs)
+        assertTrue(nodeWith("pfs=Yes").pfs)
+        assertTrue(nodeWith("pfs=on").pfs)
+        assertFalse(nodeWith("pfs=0").pfs)
+        assertFalse(nodeWith("pfs=false").pfs)
+        assertFalse(nodeWith("pfs=off").pfs)
+        // 缺省 pfs 参数时视为未启用
+        assertFalse(Node("mirage://$pw@203.0.113.7:8443?sni=example.com").pfs)
+        // 带 #fragment 时须先剥锚点再解析 query
+        assertTrue(Node("mirage://$pw@203.0.113.7:8443?sni=example.com&pfs=1#MyTag").pfs)
+        assertFalse(Node("mirage://$pw@203.0.113.7:8443?sni=example.com&pfs=0#MyTag").pfs)
+        // fragment 里的 pfs= 不是 query 参数, 不得误判为启用
+        assertFalse(Node("mirage://$pw@203.0.113.7:8443?sni=example.com#pfs=1").pfs)
+    }
+
+    @Test
+    fun `hasExplicitPfsParam 只认 query 里的显式 pfs 参数且大小写不敏感`() {
+        assertTrue(Node.hasExplicitPfsParam("mirage://$pw@203.0.113.7:8443?sni=example.com&pfs=1"))
+        assertTrue(Node.hasExplicitPfsParam("mirage://$pw@203.0.113.7:8443?sni=example.com&PFS=0"))
+        assertFalse(Node.hasExplicitPfsParam("mirage://$pw@203.0.113.7:8443?sni=example.com"))
+        // fragment 里的不算
+        assertFalse(Node.hasExplicitPfsParam("mirage://$pw@203.0.113.7:8443?sni=example.com#pfs=1"))
+    }
+
+    @Test
+    fun `uriOf 在 pfs 开关开启时追加参数 缺省不追加`() {
+        val base = Node.uriOf("203.0.113.7", "8443", pw, "example.com")
+        assertEquals("mirage://$pw@203.0.113.7:8443?sni=example.com", base)
+        assertFalse(Node.hasExplicitPfsParam(base))
+        assertFalse(Node(base).pfs)
+
+        val withPfs = Node.uriOf("203.0.113.7", "8443", pw, "example.com", pfs = true)
+        assertEquals("mirage://$pw@203.0.113.7:8443?sni=example.com&pfs=1", withPfs)
+        assertTrue(Node.hasExplicitPfsParam(withPfs))
+        assertTrue(Node(withPfs).pfs)
+    }
+
+    @Test
+    fun `withPfs 开关 pfs 并保留其余参数与 fragment`() {
+        val uri = "mirage://$pw@203.0.113.7:8443?sni=example.com&pool_size=8#MyTag"
+
+        val on = Node.withPfs(uri, true)
+        assertEquals("mirage://$pw@203.0.113.7:8443?sni=example.com&pool_size=8&pfs=1#MyTag", on)
+        assertTrue(Node(on).pfs)
+
+        // 关闭时移除已有 pfs= 参数, 还原为原 URI
+        val off = Node.withPfs(on, false)
+        assertEquals(uri, off)
+        assertFalse(Node(off).pfs)
+        assertFalse(Node.hasExplicitPfsParam(off))
+
+        // 无 query 时: 开启需补 `?`, 关闭不得引入 `?`
+        val noQuery = "mirage://$pw@192.0.2.1:443#T"
+        assertEquals("mirage://$pw@192.0.2.1:443?pfs=1#T", Node.withPfs(noQuery, true))
+        assertEquals(noQuery, Node.withPfs(noQuery, false))
+
+        // 已有的 pfs=0 先移除再按开关重加 (参数位置不影响结果)
+        val legacy = "mirage://$pw@203.0.113.7:8443?pfs=0&sni=example.com"
+        assertEquals("mirage://$pw@203.0.113.7:8443?sni=example.com&pfs=1", Node.withPfs(legacy, true))
+        assertEquals("mirage://$pw@203.0.113.7:8443?sni=example.com", Node.withPfs(legacy, false))
+    }
+
+    @Test
+    fun `带 pfs 参数的 URI 脱敏仍不泄露口令`() {
+        val withPfsUri = "mirage://$pw@203.0.113.7:8443?sni=example.com&pfs=1"
+        val out = Node.redact(withPfsUri)
+        assertEquals("mirage://***@203.0.113.7:8443", out)
+        assertFalse(out.contains(pw))
+        for (n in 1..pw.length) {
+            assertFalse("脱敏后含口令前 $n 个字符", out.contains(pw.take(n)))
+        }
+        // pfs 开关不改变脱敏结果
+        assertEquals(Node.redact(uri), Node.redact(Node.withPfs(uri, true)))
     }
 }

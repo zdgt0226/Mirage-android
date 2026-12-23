@@ -3,12 +3,20 @@ package com.mirage.android.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Typeface
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
@@ -16,7 +24,10 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.mirage.android.R
 import com.mirage.android.core.ConfigBackup
+import com.mirage.android.core.CoreController
 import com.mirage.android.core.CoreManager
+import com.mirage.android.core.LogExporter
+import com.mirage.android.core.LogStore
 import com.mirage.android.core.MirageNative
 import com.mirage.android.core.TunConfigStore
 import com.mirage.android.data.repository.DnsRepository
@@ -24,6 +35,8 @@ import com.mirage.android.data.repository.NodeRepository
 import com.mirage.android.data.repository.RuleRepository
 import com.mirage.android.data.repository.VpnRepository
 import com.mirage.android.ui.theme.MirageTheme
+import java.io.File
+import kotlinx.coroutines.launch
 
 /**
  * 设置项的弹层拉起与摘要生成。
@@ -62,6 +75,132 @@ internal object SettingsActions {
         TunConfigDialog(activity) { onChanged() }.show()
     }
 
+    /**
+     * 简洁的运行日志查看器：级别切换 / 刷新 / 复制 / 清空 + 两个导出入口。
+     *
+     * 日志主体是定高 [ScrollView] 内嵌等宽字体 [TextView]，顶部一排紧凑文字按钮；
+     * 底部按钮负责「保存纯文本日志」（SAF 由宿主 Activity 拉起）与「分享诊断包」。
+     * 全部文案取自资源，本文件不得出现中文字面量（LocalizationTest 门禁）。
+     */
+    fun showLogs(activity: AppCompatActivity, onSaveLogFile: () -> Unit) {
+        val density = activity.resources.displayMetrics.density
+        fun Int.dp(): Int = (this * density).toInt()
+        var currentLogs = LogExporter.collectSanitizedLogs(activity)
+
+        val logView = TextView(activity).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setTextIsSelectable(true)
+        }
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                360.dp(),
+            ).apply {
+                topMargin = 8.dp()
+            }
+            addView(
+                logView,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+
+        fun renderLogs(scrollToBottom: Boolean = false) {
+            logView.text = currentLogs.ifBlank { activity.getString(R.string.logs_no_match) }
+            if (scrollToBottom) {
+                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+
+        val selectableBg = TypedValue().also {
+            activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, it, true)
+        }.resourceId
+
+        fun compactButton(labelRes: Int, onClick: () -> Unit): TextView = TextView(activity).apply {
+            text = activity.getString(labelRes)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            isClickable = true
+            setBackgroundResource(selectableBg)
+            setPadding(6.dp(), 8.dp(), 6.dp(), 8.dp())
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { onClick() }
+        }
+
+        val buttonRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(compactButton(R.string.logs_level_btn) {
+                val levels = arrayOf("info", "debug", "warn", "error")
+                AlertDialog.Builder(activity)
+                    .setTitle(R.string.logs_level_title)
+                    .setItems(levels) { _, which ->
+                        val level = levels[which]
+                        CoreController.setLogLevel(level)
+                        Toast.makeText(
+                            activity,
+                            activity.getString(R.string.logs_level_set, level),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                    .show()
+            })
+            addView(compactButton(R.string.logs_refresh_btn) {
+                currentLogs = LogExporter.collectSanitizedLogs(activity)
+                renderLogs(scrollToBottom = true)
+            })
+            addView(compactButton(R.string.copy) {
+                if (currentLogs.isBlank()) {
+                    Toast.makeText(activity, R.string.logs_empty_copy, Toast.LENGTH_SHORT).show()
+                } else {
+                    val cm = activity.getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText("mirage-logs", currentLogs))
+                    Toast.makeText(activity, R.string.logs_copied, Toast.LENGTH_SHORT).show()
+                }
+            })
+            addView(compactButton(R.string.logs_clear_btn) {
+                LogStore.clear()
+                CoreController.clearNativeLogs()
+                File(activity.filesDir, "core.log").delete()
+                currentLogs = ""
+                renderLogs()
+                Toast.makeText(activity, R.string.logs_cleared, Toast.LENGTH_SHORT).show()
+            })
+        }
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16.dp(), 12.dp(), 16.dp(), 4.dp())
+            addView(buttonRow)
+            addView(scroll)
+        }
+
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle(R.string.traffic_logs_title)
+            .setView(root)
+            .setPositiveButton(R.string.logs_export_file) { _, _ -> onSaveLogFile() }
+            .setNeutralButton(R.string.traffic_export_diag) { _, _ ->
+                activity.lifecycleScope.launch {
+                    try {
+                        LogExporter.shareDiagnosticZip(activity)
+                    } catch (e: Exception) {
+                        Toast.makeText(
+                            activity,
+                            activity.getString(R.string.diag_export_failed, e.message ?: ""),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+            .setNegativeButton(R.string.close, null)
+            .create()
+        dialog.show()
+        renderLogs(scrollToBottom = true)
+    }
+
     fun showCore(
         activity: AppCompatActivity,
         onPickSo: () -> Unit,
@@ -78,7 +217,7 @@ internal object SettingsActions {
 
     fun showVersion(activity: AppCompatActivity, onManageCore: () -> Unit) {
         val activeCore = CoreManager.getInstance(activity).getActiveCore()
-        val nativeVer = runCatching { MirageNative.version() }.getOrDefault("")
+        val nativeVer = CoreController.getCoreVersion().ifBlank { runCatching { MirageNative.version() }.getOrDefault("") }
 
         val dialog = BottomSheetDialog(activity)
         val composeView = ComposeView(activity).apply {

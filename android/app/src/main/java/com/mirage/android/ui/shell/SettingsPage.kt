@@ -94,6 +94,7 @@ fun SettingsPage(
     onOpenTun: () -> Unit,
     onOpenCore: () -> Unit,
     onOpenVersion: () -> Unit,
+    onOpenLogs: () -> Unit,
     onBackup: () -> Unit,
     onRestore: () -> Unit,
     modifier: Modifier = Modifier,
@@ -112,6 +113,7 @@ fun SettingsPage(
         onOpenTun = onOpenTun,
         onOpenCore = onOpenCore,
         onOpenVersion = onOpenVersion,
+        onOpenLogs = onOpenLogs,
         onBackup = onBackup,
         onRestore = onRestore,
     )
@@ -305,6 +307,7 @@ private fun settingsBlocks(
     onOpenTun: () -> Unit,
     onOpenCore: () -> Unit,
     onOpenVersion: () -> Unit,
+    onOpenLogs: () -> Unit,
     onBackup: () -> Unit,
     onRestore: () -> Unit,
 ): List<Pair<SettingsBlock, List<SettingsEntry>>> = listOf(
@@ -359,6 +362,11 @@ private fun settingsBlocks(
             titleRes = R.string.version_dialog_title,
             summary = stringResource(R.string.version_summary),
             onClick = onOpenVersion,
+        ),
+        SettingsEntry(
+            titleRes = R.string.traffic_logs_title,
+            summary = stringResource(R.string.logs_entry_summary),
+            onClick = onOpenLogs,
         ),
     ),
     SettingsBlock.Config to listOf(

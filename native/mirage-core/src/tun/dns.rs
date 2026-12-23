@@ -81,13 +81,50 @@ pub fn get_remote_dns() -> std::net::IpAddr {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// 清空直连 DNS 缓存与 FlightMap (VPN 重连/断开时调用)
+/// 清空直连 DNS 缓存、负缓存与 FlightMap (VPN 重连/断开时调用)
 pub fn clear_direct_cache() {
     let mut map = direct_cache().lock().unwrap_or_else(|e| e.into_inner());
     map.clear();
+    let mut neg = negative_cache().lock().unwrap_or_else(|e| e.into_inner());
+    neg.clear();
     let mut flights = flight_map().lock().unwrap_or_else(|e| e.into_inner());
     flights.clear();
     tracing::info!("[TUN-DNS] 直连 DNS 缓存与 FlightMap 已清空");
+}
+
+/// 短时负缓存 TTL / 容量上限 (NXDOMAIN/NODATA 确认后立即短路, 防每秒重打 4 路 UDP)
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+const NEGATIVE_CACHE_MAX: usize = 1024;
+
+/// NXDOMAIN / NODATA 短时负缓存 (归一化域名 → 确认时刻)
+fn negative_cache() -> &'static StdMutex<HashMap<String, Instant>> {
+    static N: OnceLock<StdMutex<HashMap<String, Instant>>> = OnceLock::new();
+    N.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// 写入负缓存 (带容量上限与过期淘汰, 防 OOM)
+fn insert_negative_cache(domain: &str) {
+    let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
+    let mut map = negative_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= NEGATIVE_CACHE_MAX {
+        let now = Instant::now();
+        map.retain(|_, at| now.duration_since(*at) < NEGATIVE_CACHE_TTL);
+        if map.len() >= NEGATIVE_CACHE_MAX {
+            if let Some(k) = map.keys().next().cloned() {
+                map.remove(&k);
+            }
+        }
+    }
+    map.insert(domain_clean, Instant::now());
+}
+
+/// 负缓存命中判定 (命中且未过期返回 true)
+fn is_in_negative_cache(domain: &str) -> bool {
+    let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
+    let map = negative_cache().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&domain_clean)
+        .map(|at| at.elapsed() < NEGATIVE_CACHE_TTL)
+        .unwrap_or(false)
 }
 
 const DIRECT_CACHE_MAX: usize = 4096;
@@ -95,6 +132,11 @@ const DIRECT_CACHE_MAX: usize = 4096;
 /// 安全写入直连 DNS 缓存 (带容量上限与过期淘汰, 防 OOM)
 pub(crate) fn insert_direct_cache(domain: String, ip: std::net::Ipv4Addr, is_direct: bool) {
     let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
+    // 正缓存优先: 拿到真实 IP 后同步移除该域名的负缓存条目
+    negative_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&domain_clean);
     let mut map = direct_cache().lock().unwrap_or_else(|e| e.into_inner());
     if map.len() >= DIRECT_CACHE_MAX {
         let now = Instant::now();
@@ -173,6 +215,17 @@ fn skip_dns_name(buf: &[u8], mut offset: usize) -> Option<usize> {
         offset += 1 + len;
     }
     None
+}
+
+/// 判定应答是否为负应答: RCODE=3 (NXDOMAIN) 或 NOERROR 且 ancount==0 (NODATA)。
+/// SERVFAIL (2) / REFUSED (5) 或含回答记录的应答一律不视为负应答。
+fn is_negative_dns_reply(buf: &[u8]) -> bool {
+    if buf.len() < 12 {
+        return false;
+    }
+    let rcode = buf[3] & 0x0F;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]);
+    rcode == 3 || (rcode == 0 && ancount == 0)
 }
 
 /// 解析上游应答, 遍历并提取首个有效 A 记录 (完美支持 CNAME 链与压缩指针)。
@@ -258,7 +311,13 @@ where
         }
     }
 
-    // 2. Single-Flight 并发防击穿: 若同一域名已有解析任务在进行，挂载监听其结果，避免重复发包
+    // 2. 短时负缓存: 多数上游已确认 NXDOMAIN/NODATA, 直接 0ms 返回, 避免反复重打 4 路 UDP
+    if is_in_negative_cache(&domain_clean) {
+        tracing::debug!("[TUN-DNS] 命中负缓存 (NXDOMAIN/NODATA): {}", domain_clean);
+        return None;
+    }
+
+    // 3. Single-Flight 并发防击穿: 若同一域名已有解析任务在进行，挂载监听其结果，避免重复发包
     let (mut rx, guard, tx) = {
         let mut flights = flight_map().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing_rx) = flights.get(&domain_clean) {
@@ -325,10 +384,22 @@ async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
     let up3 = std::net::SocketAddr::from((std::net::Ipv4Addr::new(180, 184, 1, 1), 53));
     let up4 = std::net::SocketAddr::from((std::net::Ipv4Addr::new(114, 114, 114, 114), 53));
 
-    let upstreams = [up1, up2, up3, up4];
+    // 唯一上游集合 (primary_dns 与后 3 路之一相同时避免重复发包/重复计票)
+    let unique_upstreams: Vec<std::net::SocketAddr> = {
+        let mut seen: Vec<std::net::SocketAddr> = Vec::with_capacity(4);
+        for up in [up1, up2, up3, up4] {
+            if !seen.contains(&up) {
+                seen.push(up);
+            }
+        }
+        seen
+    };
+    // 负应答法定票数: 至少 2 个不同上游达成一致才确认, 防止单一上游异常误杀
+    let neg_quorum = unique_upstreams.len().min(2);
+    let mut neg_voters: Vec<std::net::SocketAddr> = Vec::new();
 
     // 第一轮极速并发广播
-    for up in &upstreams {
+    for up in &unique_upstreams {
         let _ = sock.send_to(&query, *up).await;
     }
 
@@ -351,7 +422,7 @@ async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
             }
             match tokio::time::timeout(remain, sock.recv_from(&mut buf)).await {
                 Ok(Ok((v, from))) => {
-                    if upstreams.contains(&from)
+                    if unique_upstreams.contains(&from)
                         && v >= 2
                         && u16::from_be_bytes([buf[0], buf[1]]) == id
                     {
@@ -386,6 +457,21 @@ async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
                                 return Some(direct_v4);
                             }
                         }
+                        // NXDOMAIN / NODATA 多数确认: 不再干等 350ms 重传与 1200ms 超时
+                        if is_negative_dns_reply(&buf[..v]) && !neg_voters.contains(&from) {
+                            neg_voters.push(from);
+                            if neg_voters.len() >= neg_quorum {
+                                insert_negative_cache(domain);
+                                tracing::debug!(
+                                    "[TUN-DNS] 上游多数确认无 A 记录/NXDOMAIN ({}ms, {}/{}): {}",
+                                    start_time.elapsed().as_millis(),
+                                    neg_voters.len(),
+                                    unique_upstreams.len(),
+                                    domain
+                                );
+                                return None;
+                            }
+                        }
                     }
                 }
                 Ok(Err(_)) => break,
@@ -395,7 +481,7 @@ async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
 
         // 若首轮 350ms 未收到任何有效回包，触发快速重传
         if attempt == 0 {
-            for up in &upstreams {
+            for up in &unique_upstreams {
                 let _ = sock.send_to(&query, *up).await;
             }
         }
@@ -1020,5 +1106,61 @@ mod tests {
         }
         drop(tx_a);
         drop(tx_b);
+    }
+
+    #[test]
+    fn test_is_negative_dns_reply() {
+        // 最小 12B DNS 响应头: ID(2) + flags(2) + QD(2) + AN(2) + NS(2) + AR(2)
+        let mut buf = [0u8; 12];
+        // QR + RD
+        buf[2] = 0x81;
+        // RCODE=3 (NXDOMAIN) → true
+        buf[3] = 0x83;
+        assert!(is_negative_dns_reply(&buf));
+        // RCODE=0 & ancount=0 (NOERROR + NODATA) → true
+        buf[3] = 0x80;
+        buf[6..8].copy_from_slice(&0u16.to_be_bytes());
+        assert!(is_negative_dns_reply(&buf));
+        // RCODE=0 & ancount=1 (含回答记录) → false
+        buf[6..8].copy_from_slice(&1u16.to_be_bytes());
+        assert!(!is_negative_dns_reply(&buf));
+        // RCODE=2 (SERVFAIL) → false
+        buf[3] = 0x82;
+        buf[6..8].copy_from_slice(&0u16.to_be_bytes());
+        assert!(!is_negative_dns_reply(&buf));
+        // 不足 12B → false
+        assert!(!is_negative_dns_reply(&buf[..11]));
+    }
+
+    #[tokio::test]
+    async fn test_negative_cache_short_circuits_and_clears() {
+        let _guard = crate::direct::acquire_test_guard();
+        clear_direct_cache();
+
+        let domain = "nx.example.test";
+        insert_negative_cache(domain);
+
+        // 负缓存命中: 直接返回 None 且不调用 resolver 闭包
+        let mut called = false;
+        let result = resolve_upstream_with(domain, || {
+            called = true;
+            std::future::ready(Some(std::net::Ipv4Addr::new(192, 0, 2, 1)))
+        })
+        .await;
+        assert!(result.is_none());
+        assert!(!called, "负缓存命中时绝不能触发上游解析");
+
+        // clear_direct_cache 同步清空负缓存后, resolver 闭包应正常被调用
+        clear_direct_cache();
+        let mut called2 = false;
+        let result2 = resolve_upstream_with(domain, || {
+            called2 = true;
+            std::future::ready(Some(std::net::Ipv4Addr::new(192, 0, 2, 1)))
+        })
+        .await;
+        assert_eq!(result2, Some(std::net::Ipv4Addr::new(192, 0, 2, 1)));
+        assert!(called2, "负缓存清空后必须正常调用 resolver 闭包");
+
+        clear_direct_cache();
     }
 }

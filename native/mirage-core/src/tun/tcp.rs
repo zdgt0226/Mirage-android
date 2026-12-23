@@ -1138,6 +1138,58 @@ pub async fn resolve_direct_target(
     DirectTarget::FallbackProxy
 }
 
+/// 直连 socket 重传硬上限 (毫秒): 发送队列非空时 Linux 内核会停止发送 Keepalive 探测,
+/// 退回 `tcp_retries2` 指数退避重传 (最长可达 13–30 分钟)。没有该硬上限时,
+/// 微信等直连 IM 在蜂窝 CGNAT 静默掉表或息屏后半开, 发消息会一直卡在「等待」。
+/// 12s 硬上限保证未确认数据在一拍内速断, 应用层立即重连。
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DIRECT_TCP_USER_TIMEOUT_MS: libc::c_int = 12_000;
+
+/// 给直连 TCP socket 设置 KeepAlive 与重传硬上限参数:
+/// 15s 探测 / 5s 间隔 / 3 次重试 (击穿 30s CGNAT 静默掉表阈值) +
+/// TCP_USER_TIMEOUT 12s (发送队列非空时未确认数据重传的硬上限)。
+#[cfg(unix)]
+fn apply_direct_tcp_timeouts(raw_fd: libc::c_int) {
+    // SAFETY: raw_fd 是调用方持有的有效 socket fd, setsockopt 仅写入内核套接字选项。
+    unsafe {
+        let idle: libc::c_int = 15;
+        libc::setsockopt(
+            raw_fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            &idle as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&idle) as libc::socklen_t,
+        );
+        let intvl: libc::c_int = 5;
+        libc::setsockopt(
+            raw_fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            &intvl as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&intvl) as libc::socklen_t,
+        );
+        let cnt: libc::c_int = 3;
+        libc::setsockopt(
+            raw_fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            &cnt as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&cnt) as libc::socklen_t,
+        );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let user_timeout: libc::c_int = DIRECT_TCP_USER_TIMEOUT_MS;
+            libc::setsockopt(
+                raw_fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &user_timeout as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&user_timeout) as libc::socklen_t,
+            );
+        }
+    }
+}
+
 /// 直连路径: smoltcp socket ⇄ 真实 TCP socket (protect 绕过 TUN，带自动回退代理)。
 #[allow(clippy::too_many_arguments)]
 async fn relay_direct(
@@ -1295,43 +1347,24 @@ async fn relay_direct(
     };
     let raw_fd = sock.as_raw_fd();
     // 启用 TCP KeepAlive 并显式指定移动蜂窝网 NAT 活跃参数 (15s 探测, 5s 间隔, 3次重试, 击穿 30s CGNAT 阈值)
+    // + TCP_USER_TIMEOUT 12s 重传硬上限 (详见 apply_direct_tcp_timeouts)
     let _ = sock.set_keepalive(true);
     #[cfg(unix)]
-    unsafe {
-        let idle: libc::c_int = 15;
-        libc::setsockopt(
-            raw_fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_KEEPIDLE,
-            &idle as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&idle) as libc::socklen_t,
-        );
-        let intvl: libc::c_int = 5;
-        libc::setsockopt(
-            raw_fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_KEEPINTVL,
-            &intvl as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&intvl) as libc::socklen_t,
-        );
-        let cnt: libc::c_int = 3;
-        libc::setsockopt(
-            raw_fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_KEEPCNT,
-            &cnt as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&cnt) as libc::socklen_t,
-        );
+    {
+        apply_direct_tcp_timeouts(raw_fd);
         // TCP MSS Clamping: 显式将出站 SYN 通告的 MSS 限制在安全阈值内，杜绝蜂窝网络 PMTU 黑洞 (如移动基站 1400/1432 MTU 下 3~4KB TLS 证书大包静默丢弃)
         // IPv4: 1360 (1400 MTU - 20 IP - 20 TCP), IPv6: 1340 (1400 MTU - 40 IPv6 - 20 TCP)
         let mss: libc::c_int = if addr.is_ipv4() { 1360 } else { 1340 };
-        libc::setsockopt(
-            raw_fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_MAXSEG,
-            &mss as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&mss) as libc::socklen_t,
-        );
+        // SAFETY: raw_fd 是调用方持有的有效 socket fd, setsockopt 仅写入内核套接字选项。
+        unsafe {
+            libc::setsockopt(
+                raw_fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_MAXSEG,
+                &mss as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&mss) as libc::socklen_t,
+            );
+        }
     }
     // protect: 直连 socket 也要绕过 TUN (否则 0.0.0.0/0→tun0 环路)
     crate::protect::protect(raw_fd);
@@ -1435,6 +1468,7 @@ async fn relay_direct(
     let to_tunnel = async move {
         let mut up_bytes: u64 = 0;
         let mut timed_out = false;
+        let mut aborted = false;
         let mut buf = [0u8; 65536];
         let mut timeout_dur = crate::tun::adaptive_idle::compute_adaptive_timeout(
             Some(target_ip),
@@ -1452,6 +1486,9 @@ async fn relay_direct(
                 }
                 Ok(Ok(n)) => {
                     if rw.write_all(&buf[..n]).await.is_err() {
+                        // 写真实 socket 失败 (RST / ETIMEDOUT / EPIPE 等): 异常断链,
+                        // 交由循环外立即回 RST 速断, 不再等排空。
+                        aborted = true;
                         break;
                     }
                     if up_bytes == 0 {
@@ -1495,15 +1532,17 @@ async fn relay_direct(
                 }
             }
         }
-        (up_bytes, timed_out)
+        (up_bytes, timed_out, aborted)
     };
     let down_atomic = conn_down.clone();
     let srv_flag_from = server_has_downloaded.clone();
     let last_act_from = last_active.clone();
     let is_im_flag_from = is_im_app.clone();
+    let local_abort_from = local_abort.clone();
     let from_tunnel = async move {
         let mut down_bytes: u64 = 0;
         let mut timed_out = false;
+        let mut aborted = false;
         let mut buf = [0u8; 65536];
         let mut timeout_dur = crate::tun::adaptive_idle::compute_adaptive_timeout(
             Some(target_ip),
@@ -1557,7 +1596,12 @@ async fn relay_direct(
                     );
                     srv_flag_from.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                Ok(Err(_)) => break,
+                Ok(Err(_)) => {
+                    // 读真实 socket 出错 (RST / ETIMEDOUT 等): 异常断链,
+                    // 循环外立即回 RST 速断, 让应用层快速重连。
+                    aborted = true;
+                    break;
+                }
                 Err(_) => {
                     timeout_dur = effective_idle_timeout(
                         timeout_dur,
@@ -1573,7 +1617,12 @@ async fn relay_direct(
                 }
             }
         }
-        (down_bytes, timed_out)
+        if aborted {
+            // 异常断链: abort() 向客户端回 RST; 此时不得再优雅 shutdown() 补发 FIN
+            // (RST 之后再 FIN 会被对端判为残留/乱序)。
+            local_abort_from.abort();
+        }
+        (down_bytes, timed_out, aborted)
     };
     tokio::pin!(to_tunnel);
     tokio::pin!(from_tunnel);
@@ -1587,15 +1636,20 @@ async fn relay_direct(
             local_abort.abort();
             close_reason = crate::tun::adaptive_idle::CloseReason::ClientClosed;
         }
-        (u, u_timeout) = &mut to_tunnel => {
+        (u, u_timeout, u_aborted) = &mut to_tunnel => {
             up = u;
-            if u_timeout {
+            if u_aborted {
+                // 写真实 socket 失败 (RST / ETIMEDOUT / EPIPE 等): 立即 abort() 回 RST 速断,
+                // 跳过 drain_while_progressing (等已断的远端响应无意义)。
+                local_abort.abort();
+                close_reason = crate::tun::adaptive_idle::CloseReason::Error;
+            } else if u_timeout {
                 // 双向共享 last_active 已达空闲超时: 不再排空续命, 直接结束释放连接。
                 close_reason = crate::tun::adaptive_idle::CloseReason::IdleTimeout;
             } else {
                 close_reason = crate::tun::adaptive_idle::CloseReason::ClientClosed;
                 // 客户端先 FIN: 服务端可能仍在慢响应, 按 30s 无进展上限排空下行。
-                if let Some((d, _)) =
+                if let Some((d, _, _)) =
                     drain_while_progressing(&mut from_tunnel, &conn_down, HALF_CLOSE_DRAIN_IDLE)
                         .await
                 {
@@ -1603,15 +1657,19 @@ async fn relay_direct(
                 }
             }
         }
-        (d, d_timeout) = &mut from_tunnel => {
+        (d, d_timeout, d_aborted) = &mut from_tunnel => {
             down = d;
-            if d_timeout {
+            if d_aborted {
+                // 异常断链: from_tunnel 内已经 local_abort_from.abort() 向客户端回 RST,
+                // 跳过排空直接结束。
+                close_reason = crate::tun::adaptive_idle::CloseReason::Error;
+            } else if d_timeout {
                 // 空闲超时: 不再排空续命, 直接结束。
                 close_reason = crate::tun::adaptive_idle::CloseReason::IdleTimeout;
             } else {
                 close_reason = crate::tun::adaptive_idle::CloseReason::ServerClosed;
                 // 服务端正常关闭 (FIN): 按 3s 短上限排空剩余上行, 快收空闲连接。
-                if let Some((u, _)) =
+                if let Some((u, _, _)) =
                     drain_while_progressing(&mut to_tunnel, &conn_up, SERVER_CLOSED_UPLOAD_DRAIN_IDLE)
                         .await
                 {
@@ -1898,5 +1956,38 @@ mod tests {
             SERVER_CLOSED_UPLOAD_DRAIN_IDLE,
             std::time::Duration::from_secs(3)
         );
+    }
+
+    /// Linux 下直连 socket 超时参数在真实 socket 上生效:
+    /// TCP_USER_TIMEOUT 经 getsockopt 读回 12_000ms, KeepAlive 参数与预期一致。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn direct_tcp_timeouts_applied_to_real_socket() {
+        use std::os::unix::io::AsRawFd;
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        let raw_fd = sock.as_raw_fd();
+        apply_direct_tcp_timeouts(raw_fd);
+
+        let get_opt = |opt: libc::c_int| -> libc::c_int {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: sock 持有有效 socket fd。
+            let rc = unsafe {
+                libc::getsockopt(
+                    raw_fd,
+                    libc::IPPROTO_TCP,
+                    opt,
+                    &mut val as *mut _ as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt(option={opt}) 应成功");
+            val
+        };
+        assert_eq!(get_opt(libc::TCP_USER_TIMEOUT), DIRECT_TCP_USER_TIMEOUT_MS);
+        assert_eq!(DIRECT_TCP_USER_TIMEOUT_MS, 12_000);
+        assert_eq!(get_opt(libc::TCP_KEEPIDLE), 15);
+        assert_eq!(get_opt(libc::TCP_KEEPINTVL), 5);
+        assert_eq!(get_opt(libc::TCP_KEEPCNT), 3);
     }
 }

@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
         sni: std::env::var("MIRAGE_SNI").unwrap_or("speedtest.net".into()),
         pool_size: 8,
         pfs: false,
-        udp_mux: true,
+        udp_mux: Some(true),
     };
     eprintln!(
         "[fd_stress] 连 {}:{} 构建引擎...",

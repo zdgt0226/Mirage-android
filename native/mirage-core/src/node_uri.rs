@@ -16,6 +16,7 @@ pub struct NodeUri {
     pub sni: String,
     pub pool_size: Option<usize>,
     pub udp_mux: Option<bool>,
+    pub pfs: Option<bool>,
 }
 
 /// 百分号解码。`+` **不**当空格 —— 这是 URI 的 query 部分而非
@@ -53,6 +54,9 @@ impl NodeUri {
         let (pwd_enc, hostport_query) = rest
             .rsplit_once('@')
             .ok_or_else(|| anyhow!("缺少 '@' 分隔符 (格式: mirage://密码@host:port?sni=...)"))?;
+        let hostport_query = hostport_query
+            .split_once('#')
+            .map_or(hostport_query, |(before, _)| before);
 
         let (hostport, query) = match hostport_query.split_once('?') {
             Some((hp, q)) => (hp, q),
@@ -84,6 +88,7 @@ impl NodeUri {
         let mut sni = String::new();
         let mut pool_size = None;
         let mut udp_mux = None;
+        let mut pfs = None;
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             if let Some((k, v)) = pair.split_once('=') {
                 if k == "sni" {
@@ -100,6 +105,17 @@ impl NodeUri {
                         udp_mux = Some(true);
                     } else if v_lower == "0" || v_lower == "false" || v_lower == "no" {
                         udp_mux = Some(false);
+                    }
+                } else if k == "pfs" {
+                    let v_lower = v.to_lowercase();
+                    if v_lower == "1" || v_lower == "true" || v_lower == "yes" || v_lower == "on" {
+                        pfs = Some(true);
+                    } else if v_lower == "0"
+                        || v_lower == "false"
+                        || v_lower == "no"
+                        || v_lower == "off"
+                    {
+                        pfs = Some(false);
                     }
                 }
             }
@@ -123,6 +139,7 @@ impl NodeUri {
             sni,
             pool_size,
             udp_mux,
+            pfs,
         })
     }
 }
@@ -200,5 +217,28 @@ mod tests {
         // 未来新增参数不应让旧解析器炸掉
         let n = NodeUri::parse("mirage://p@h:1?sni=x.com&future=1").unwrap();
         assert_eq!(n.sni, "x.com");
+    }
+
+    #[test]
+    fn parses_pfs_query_param() {
+        // 大小写不敏感的真值写法 (与 udp_mux 风格一致)
+        for v in ["1", "true", "TRUE", "yes", "on"] {
+            let uri = format!("mirage://p@203.0.113.1:443?sni=example.com&pfs={v}");
+            let n = NodeUri::parse(&uri).unwrap();
+            assert_eq!(n.pfs, Some(true), "pfs={v} 应解析为 Some(true)");
+        }
+        // 假值写法
+        for v in ["0", "false", "no", "off"] {
+            let uri = format!("mirage://p@203.0.113.1:443?sni=example.com&pfs={v}");
+            let n = NodeUri::parse(&uri).unwrap();
+            assert_eq!(n.pfs, Some(false), "pfs={v} 应解析为 Some(false)");
+        }
+        // 带 #fragment 锚点时仍正确解析 sni 与 pfs
+        let n = NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&pfs=1#MyNode").unwrap();
+        assert_eq!(n.sni, "example.com");
+        assert_eq!(n.pfs, Some(true));
+        // 缺省 → None (不改变默认行为)
+        let n = NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com").unwrap();
+        assert_eq!(n.pfs, None, "缺省 pfs 应为 None");
     }
 }

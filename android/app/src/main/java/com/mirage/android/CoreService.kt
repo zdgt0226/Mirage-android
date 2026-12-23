@@ -809,10 +809,12 @@ class CoreService : VpnService() {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
             }
+            var screenOffAtMs = 0L
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     when (intent?.action) {
                         Intent.ACTION_SCREEN_OFF -> {
+                            screenOffAtMs = android.os.SystemClock.elapsedRealtime()
                             screenJob?.cancel()
                             screenJob = scope.launch {
                                 delay(15000)
@@ -829,12 +831,22 @@ class CoreService : VpnService() {
                         Intent.ACTION_SCREEN_ON -> {
                             screenJob?.cancel()
                             screenJob = null
+                            val offElapsedMs = if (screenOffAtMs > 0L) {
+                                android.os.SystemClock.elapsedRealtime() - screenOffAtMs
+                            } else {
+                                0L
+                            }
+                            screenOffAtMs = 0L
                             val base = if (serviceConfig.poolSize > 0) serviceConfig.poolSize else com.mirage.android.core.NodeStore.getPoolSize(this@CoreService)
                             val target = com.mirage.android.data.repository.AppFilterManager.calculateAdaptivePoolSize(
                                 screenOn = true,
                                 hasActiveHighTraffic = false,
                                 basePoolSize = base
                             )
+                            if (offElapsedMs >= 15_000L && NativeLoader.isLoaded()) {
+                                LogStore.append("[power] 亮屏冲刷息屏空闲隧道 (息屏 ${offElapsedMs / 1000}s)")
+                                runCatching { MirageNative.flushPool() }
+                            }
                             LogStore.append("[power] 屏幕点亮: 连接池恢复至用户设定 $target 条")
                             runCatching { MirageNative.setPoolSize(target) }
                         }
@@ -1194,7 +1206,8 @@ class CoreService : VpnService() {
     fun getConnectionsJsonInternal(): String = native("[]") { MirageNative.getConnectionsJson() }
     fun recentLogsInternal(): Array<String> {
         val nativeLogs = native(emptyArray()) { MirageNative.recentLogs() }
-        return (LogStore.all() + nativeLogs.toList()).takeLast(150).toTypedArray()
+        // 两侧各留尾部 150 条: 若先合并再 takeLast, Rust 日志满 150 条时会把 :core 侧的 LogStore 全部挤掉。
+        return (LogStore.all().takeLast(150) + nativeLogs.toList().takeLast(150)).toTypedArray()
     }
     fun testNodeInternal(uri: String, timeoutMs: Int): Long = native(-1L) { MirageNative.testNode(uri, timeoutMs) }
 
@@ -1477,6 +1490,7 @@ class CoreService : VpnService() {
         }
         override fun registerCallback(cb: ICoreCallback?) = registerCallbackInternal(cb)
         override fun unregisterCallback(cb: ICoreCallback?) = unregisterCallbackInternal(cb)
+        override fun getCoreVersion(): String = NativeLoader.getLoadedVersion()
     }
 
     override fun onBind(intent: Intent?): IBinder? {

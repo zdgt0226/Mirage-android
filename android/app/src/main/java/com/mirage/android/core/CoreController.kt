@@ -288,6 +288,7 @@ object CoreController {
     fun setFailoverMode(mode: String): Boolean = call { it.setFailoverMode(mode) } ?: false
     fun getFailoverMode(): String = call { it.failoverMode } ?: "best"
     fun updateNodes(nodesJson: String): Boolean = call { it.updateNodes(nodesJson) } ?: false
+    fun getCoreVersion(): String = call { it.coreVersion } ?: ""
 
     fun registerCallback(cb: ICoreCallback) {
         callbacks.add(cb)

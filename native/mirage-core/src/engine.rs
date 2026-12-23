@@ -36,7 +36,10 @@ pub struct NodeInfo {
     pub sni: String,
     pub pool_size: usize,
     pub pfs: bool,
-    pub udp_mux: bool,
+    /// UDP Mux 开关: `Some(v)` = URI 显式指定 (`udp_mux=1/0`), 需覆写运行时全局开关;
+    /// `None` = URI 未指定, `Engine::new` 必须保留 `MirageNative.setUdpMux` 在启动前
+    /// 设定的全局值, 严禁以节点默认值静默重置。
+    pub udp_mux: Option<bool>,
 }
 
 impl NodeInfo {
@@ -48,10 +51,16 @@ impl NodeInfo {
             password: uri.password.clone(),
             sni: uri.sni.clone(),
             pool_size: uri.pool_size.unwrap_or(16),
-            pfs: false,
-            udp_mux: uri.udp_mux.unwrap_or(true),
+            pfs: uri.pfs.unwrap_or(false),
+            udp_mux: uri.udp_mux,
         }
     }
+}
+
+/// 解析生效的 UDP Mux 开关 (纯函数, 便于单测): URI 显式指定 (`Some(v)`) → 返回 `v`;
+/// 未指定 (`None`) → 保留 `current_global` (`MirageNative.setUdpMux` 设定的全局开关)。
+pub(crate) fn resolve_effective_udp_mux(uri_override: Option<bool>, current_global: bool) -> bool {
+    uri_override.unwrap_or(current_global)
 }
 
 /// 移动端引擎。全部字段 Arc, 可跨线程共享。
@@ -66,7 +75,13 @@ impl Engine {
     pub fn new(node: &NodeInfo) -> Result<Arc<Self>> {
         crate::monitor::reset_session();
         crate::tun::dns::clear_direct_cache();
-        crate::proxy::udp_mux::set_udp_mux(node.udp_mux, 4);
+        // URI 显式指定 udp_mux → 覆写全局开关; 未指定 → 保留运行时值 (仅 Some 时写全局,
+        // 避免覆写 App 启动前经 MirageNative.setUdpMux 设定的值)。
+        let effective_udp_mux =
+            resolve_effective_udp_mux(node.udp_mux, crate::proxy::udp_mux::udp_mux_enabled());
+        if let Some(v) = node.udp_mux {
+            crate::proxy::udp_mux::set_udp_mux(v, 4);
+        }
         let cfg = config::single_mirage_config(
             &node.tag,
             &node.server,
@@ -75,7 +90,7 @@ impl Engine {
             &node.sni,
             node.pool_size,
             node.pfs,
-            node.udp_mux,
+            effective_udp_mux,
         );
         let mgr = OutboundManager::new(&cfg).context("构建出站失败")?;
         let fake_ip = FakeIpMapper::new(FAKE_IP_CIDR).context("初始化 fake-IP 失败")?;
@@ -266,4 +281,81 @@ pub fn list_outbounds(eng: &Engine) -> Vec<(String, String)> {
         out.push((tag.clone(), kind.to_string()));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_info_from_uri_honors_pfs() {
+        // pfs=1 → NodeInfo.pfs 为 true
+        let uri =
+            crate::node_uri::NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&pfs=1")
+                .unwrap();
+        let info = NodeInfo::from_node_uri(&uri);
+        assert!(info.pfs, "pfs=1 时 NodeInfo.pfs 应为 true");
+
+        // 缺省 pfs → false
+        let uri =
+            crate::node_uri::NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com").unwrap();
+        let info = NodeInfo::from_node_uri(&uri);
+        assert!(!info.pfs, "缺省 pfs 时 NodeInfo.pfs 应为 false");
+
+        // pfs=0 → false
+        let uri =
+            crate::node_uri::NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&pfs=0")
+                .unwrap();
+        let info = NodeInfo::from_node_uri(&uri);
+        assert!(!info.pfs, "pfs=0 时 NodeInfo.pfs 应为 false");
+    }
+
+    #[test]
+    fn resolve_effective_udp_mux_none_keeps_global() {
+        // URI 未指定 udp_mux → 保留全局开关 (true/false 两种), 不被默认值重置
+        assert!(
+            resolve_effective_udp_mux(None, true),
+            "全局开 + URI 未指定 → 应保持开"
+        );
+        assert!(
+            !resolve_effective_udp_mux(None, false),
+            "全局关 + URI 未指定 → 应保持关 (setUdpMux(false) 不得被覆写)"
+        );
+    }
+
+    #[test]
+    fn resolve_effective_udp_mux_some_overrides_global() {
+        // URI 显式指定 → 无条件覆写全局开关
+        assert!(
+            resolve_effective_udp_mux(Some(true), false),
+            "URI 显式开 mux → 应覆写全局 false"
+        );
+        assert!(
+            !resolve_effective_udp_mux(Some(false), true),
+            "URI 显式关 mux → 应覆写全局 true"
+        );
+    }
+
+    #[test]
+    fn node_info_udp_mux_from_uri() {
+        // 缺省 (无 udp_mux 参数) → None (保留运行时全局开关)
+        let uri =
+            crate::node_uri::NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com").unwrap();
+        let info = NodeInfo::from_node_uri(&uri);
+        assert_eq!(info.udp_mux, None, "URI 未指定 udp_mux 时应为 None");
+
+        // udp_mux=1 → Some(true)
+        let uri =
+            crate::node_uri::NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&udp_mux=1")
+                .unwrap();
+        let info = NodeInfo::from_node_uri(&uri);
+        assert_eq!(info.udp_mux, Some(true));
+
+        // udp_mux=0 → Some(false)
+        let uri =
+            crate::node_uri::NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&udp_mux=0")
+                .unwrap();
+        let info = NodeInfo::from_node_uri(&uri);
+        assert_eq!(info.udp_mux, Some(false));
+    }
 }

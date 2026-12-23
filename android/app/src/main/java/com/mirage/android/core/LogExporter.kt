@@ -143,6 +143,44 @@ object LogExporter {
         }.getOrDefault(jsonStr)
     }
 
+    /** 默认日志文件名 (SAF 保存入口用)。 */
+    fun defaultLogFileName(): String =
+        "mirage_log_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.log"
+
+    /**
+     * 汇聚可见日志并逐行脱敏。
+     *
+     * 优先经 AIDL 拉取 `:core` 进程的内存日志; 若为空 (如 VPN 已停止且 `:core` 已解绑),
+     * 回退读取落盘的 `filesDir/core.log`。再与 UI 进程的 [LogStore] 合并,
+     * 保留顺序去重、过滤空行后逐行 [sanitize]。
+     */
+    fun collectSanitizedLogs(context: Context): String {
+        val coreLogs = runCatching { CoreController.recentLogs().toList() }
+            .getOrDefault(emptyList())
+            .ifEmpty {
+                val persisted = File(context.filesDir, "core.log")
+                if (persisted.exists() && persisted.canRead()) {
+                    runCatching { persisted.readLines() }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+            }
+        return (LogStore.all() + coreLogs)
+            .filter { it.isNotBlank() }
+            .distinct()
+            .map { sanitize(it) }
+            .joinToString("\n")
+    }
+
+    /** 将脱敏后的纯文本日志写入用户经 SAF 选择的目标 Uri。 */
+    suspend fun savePlainLogToUri(context: Context, destUri: Uri): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.openOutputStream(destUri)?.use { out ->
+                out.write(collectSanitizedLogs(context).toByteArray(Charsets.UTF_8))
+            } != null
+        }.getOrDefault(false)
+    }
+
     /** 收集当前运行环境系统信息 JSON。 */
     fun collectSystemInfo(context: Context): String {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -192,6 +230,7 @@ object LogExporter {
         runtime.put("block_quic", runCatching { CoreController.isBlockQuic() }.getOrDefault(false))
         runtime.put("udp_mux", runCatching { CoreController.isUdpMux() }.getOrDefault(false))
         runtime.put("pool_size", runCatching { CoreController.getPoolSize() }.getOrDefault(0))
+        runtime.put("core_version", runCatching { CoreController.getCoreVersion() }.getOrDefault(""))
         json.put("runtime", runtime)
 
         return json.toString(2)
@@ -203,12 +242,8 @@ object LogExporter {
         val timeTag = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val zipFile = File(diagDir, "mirage_diag_$timeTag.zip")
 
-        // 汇聚 Native + Kotlin 日志 (统一脱敏)
-        val nativeLogs = runCatching { CoreController.recentLogs().toList() }.getOrDefault(emptyList()).ifEmpty {
-            runCatching { MirageNative.recentLogs().toList() }.getOrDefault(emptyList())
-        }
-        val appLogs = LogStore.all()
-        val combinedLogs = (appLogs + nativeLogs).distinct().map { sanitize(it) }.joinToString("\n")
+        // 汇聚 Native + Kotlin 日志 (统一脱敏; :core 不可用时回退读 core.log, 见 collectSanitizedLogs)
+        val combinedLogs = collectSanitizedLogs(context)
 
         val sysInfo = collectSystemInfo(context)
         val statsSnapshot = runCatching { CoreController.getDiagnosticSnapshotJson() }.getOrDefault("{}")

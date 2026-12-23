@@ -39,6 +39,22 @@ data class Node(
             ?.substringAfter("=")?.let { percentDecode(it) } ?: ""
     }
 
+    /**
+     * 是否启用前向保密 (PFS)。解析 query 中的 `pfs=` 参数:
+     * `1` / `true` / `yes` / `on` (大小写不敏感) 视为启用, 其余 (含缺省) 视为未启用。
+     * 解析前先剥掉 `#fragment`, 避免锚点文本混进参数值。
+     * 与上游 `node_uri` 的解析口径对齐。
+     */
+    val pfs: Boolean get() {
+        val q = uri.substringBefore("#").substringAfter("?", "")
+        val v = q.split("&").firstOrNull { it.startsWith("pfs=", ignoreCase = true) }
+            ?.substringAfter("=") ?: return false
+        return when (v.lowercase()) {
+            "1", "true", "yes", "on" -> true
+            else -> false
+        }
+    }
+
     val displayName: String get() = if (name.isNotBlank()) name else "$server:$port"
 
     companion object {
@@ -84,11 +100,41 @@ data class Node(
             return sb.toString()
         }
 
-        fun uriOf(server: String, port: String, password: String, sni: String): String {
+        fun uriOf(server: String, port: String, password: String, sni: String, pfs: Boolean = false): String {
             val host = if (server.contains(":")) "[$server]" else server
             val p = port.trim().ifEmpty { "443" }
             val s = sni.trim().ifEmpty { "www.apple.com" }
-            return "mirage://${percentEncode(password)}@$host:$p?sni=${percentEncode(s)}"
+            val base = "mirage://${percentEncode(password)}@$host:$p?sni=${percentEncode(s)}"
+            return if (pfs) "$base&pfs=1" else base
+        }
+
+        /** query 中是否显式包含 `pfs=` 参数 (大小写不敏感)。`#fragment` 里的不算。 */
+        fun hasExplicitPfsParam(uri: String): Boolean {
+            val q = uri.substringBefore("#").substringAfter("?", "")
+            return q.split("&").any { it.startsWith("pfs=", ignoreCase = true) }
+        }
+
+        /**
+         * 在 URI 上开启 / 关闭 `pfs` 参数: 保留协议头、凭据、host:port、其余 query
+         * 参数以及末尾 `#fragment`; 先移除已有的 `pfs=` 参数, [enabled] 为 true 时
+         * 再追加 `pfs=1`。用于保存粘贴链接时把用户勾选的开关落到 URI 上。
+         */
+        fun withPfs(uri: String, enabled: Boolean): String {
+            val hash = uri.indexOf("#")
+            val head = if (hash >= 0) uri.substring(0, hash) else uri
+            val frag = if (hash >= 0) uri.substring(hash) else ""
+            val q = head.indexOf("?")
+            val base = if (q >= 0) head.substring(0, q) else head
+            val params = if (q >= 0) {
+                head.substring(q + 1)
+                    .split("&")
+                    .filter { it.isNotEmpty() && !it.startsWith("pfs=", ignoreCase = true) }
+            } else {
+                emptyList()
+            }
+            val kept = if (enabled) params + "pfs=1" else params
+            val qs = if (kept.isEmpty()) "" else "?" + kept.joinToString("&")
+            return base + qs + frag
         }
 
         /**

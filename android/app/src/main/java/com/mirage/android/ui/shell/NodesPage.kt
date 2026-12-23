@@ -174,6 +174,16 @@ fun NodesPage(
                         onSelect = { viewModel.selectNode(index) },
                         onTest = { viewModel.testNode(index) },
                         onEdit = { showNodeDialog(context, viewModel, index) },
+                        onTogglePfs = {
+                            val enabled = viewModel.toggleNodePfs(index)
+                            if (enabled != null) {
+                                Toast.makeText(
+                                    context,
+                                    if (enabled) R.string.node_pfs_enabled else R.string.node_pfs_disabled,
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        },
                         onCopy = { copyUri(context, node) },
                         onDelete = { confirmDelete(context, viewModel, index, node) },
                     )
@@ -190,6 +200,7 @@ private fun NodeRow(
     onSelect: () -> Unit,
     onTest: () -> Unit,
     onEdit: () -> Unit,
+    onTogglePfs: () -> Unit,
     onCopy: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -238,7 +249,8 @@ private fun NodeRow(
             Text(
                 // 只显示 host:port。URI 里 `@` 之前那一段是口令,
                 // 整条打出来等于把口令画在屏幕上。
-                text = "${node.server}:${node.port}",
+                // PFS 开启时追加 ` · PFS` 标记 (中点非 CJK 字符, 不触发本地化门禁)。
+                text = if (node.pfs) "${node.server}:${node.port} · PFS" else "${node.server}:${node.port}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.inkSecondary,
                 maxLines = 1,
@@ -247,9 +259,11 @@ private fun NodeRow(
         }
         LatencyBadge(node = node, onTest = onTest)
         NodeOverflow(
+            pfsEnabled = node.pfs,
             onTest = onTest,
             onCopy = onCopy,
             onEdit = onEdit,
+            onTogglePfs = onTogglePfs,
             onDelete = onDelete,
         )
     }
@@ -282,9 +296,11 @@ private fun SelectedMark(selected: Boolean) {
  */
 @Composable
 private fun NodeOverflow(
+    pfsEnabled: Boolean,
     onTest: () -> Unit,
     onCopy: () -> Unit,
     onEdit: () -> Unit,
+    onTogglePfs: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = MaterialTheme.mirage
@@ -312,6 +328,9 @@ private fun NodeOverflow(
             MenuAction(R.string.node_menu_test) { open = false; onTest() }
             MenuAction(R.string.node_menu_copy) { open = false; onCopy() }
             MenuAction(R.string.node_edit_title) { open = false; onEdit() }
+            MenuAction(
+                if (pfsEnabled) R.string.node_menu_pfs_disable else R.string.node_menu_pfs_enable
+            ) { open = false; onTogglePfs() }
             HorizontalDivider()
             MenuAction(R.string.node_delete_title, danger = true) { open = false; onDelete() }
         }

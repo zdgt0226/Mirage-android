@@ -17,7 +17,7 @@
 //! fake-IP 目的 → 反查域名 → ATYP=0x03 (服务端远程解析, 抗污染);
 //! 裸 IP 目的 → ATYP=0x01/0x04。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -38,6 +38,11 @@ const FIRST_DOWNLINK_TIMEOUT: Duration = Duration::from_secs(8);
 /// → 客户端 QUIC 快速回落 TCP, 不再静默丢包黑洞)。
 const MAX_FLOWS: usize = 512;
 static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
+/// WireGuard 直连探测窗口: 窗口内未收到合法 WG 握手回包 (Type 2/3) 即平滑回落
+/// Mirage 代理路径 (覆盖常见 RTT + 一次客户端重传间隔, 不显著拖慢非 WG 流)。
+const WG_DIRECT_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// 探测期缓存数据报上限: 回落代理时补发, 防止丢包。
+const WG_PROBE_BUFFER_CAP: usize = 8;
 
 /// 人类可读字节数 (日志用)。
 pub fn human_bytes(n: u64) -> String {
@@ -117,8 +122,9 @@ impl UdpEngine {
         }
 
         // 屏蔽海外 QUIC (UDP 443): 仅对海外/代理连接回送 ICMP Port Unreachable, 促使客户端 Cronet/OkHttp 瞬间降级到 HTTP/2 TCP 隧道;
-        // 国内直连 (如国内视频、腾讯、阿里等 QUIC) 正常放行直连传输
-        if dst.port() == 443 && crate::direct::is_block_quic() {
+        // 国内直连 (如国内视频、腾讯、阿里等 QUIC) 正常放行直连传输。
+        // 仅拦截真正的 QUIC Initial 首包 (is_quic_initial 精确识别), 避免误伤监听 UDP 443 的 WireGuard 等非 QUIC 协议。
+        if dst.port() == 443 && crate::direct::is_block_quic() && is_quic_initial(payload) {
             let is_direct = crate::direct::should_direct(fake_domain.as_deref(), Some(dst.ip()));
             if !is_direct {
                 if let Some(icmp) = build_icmp_port_unreachable(raw_pkt) {
@@ -258,6 +264,37 @@ async fn udp_flow_relay(
         }
     }
 
+    // ── WG 握手直连探测预检 (仅 Default+Proxy+裸 IP; 严格尊重 Block/用户规则/Global Mode/Fake-IP) ──
+    // 首包先从 rx 取出: 若是标准 WireGuard Handshake Initiation, 先尝试直连探测
+    // (修复 tui-android wireproxy 的 WG 握手包默认命中 UDP 代理路径后, 服务端/链路
+    // 不支持时首下行超时无法握手的问题); 否则缓存入 `prefetched`, 代理路径优先消费,
+    // 确保首包不丢。
+    let mut prefetched: VecDeque<(SocketAddr, SocketAddr, Vec<u8>)> = VecDeque::new();
+    if action == crate::direct::RuleAction::Proxy
+        && source == crate::direct::DecisionSource::Default
+        && !engine.is_fake_ip(&key.dst)
+    {
+        let first_pkt = match tokio::time::timeout(UDP_IDLE, rx.recv()).await {
+            Ok(Some(v)) => v,
+            // 通道关闭或长时间无包: 无可转发, 直接退出 (FlowGuard 清理流表槽位)。
+            _ => return,
+        };
+        if should_try_wireguard_direct_probe(action, source, false, &first_pkt.2) {
+            match try_wireguard_direct_flow(stack.clone(), key, first_pkt, rx).await {
+                // 直连已接管整个流 (探测成功并中继完毕, 或 rx 已关闭)
+                None => return,
+                // 探测失败: 回落代理路径, 探测期缓存的包需经代理补发。
+                Some((buffered, returned_rx)) => {
+                    rx = returned_rx;
+                    prefetched.extend(buffered);
+                }
+            }
+        } else {
+            // 非 WG 首包: 缓存, 代理路径优先消费。
+            prefetched.push_back(first_pkt);
+        }
+    }
+
     // 取出站节点
     let node = match engine.outbounds.get(engine.default_tag()) {
         Some(n) => n,
@@ -350,16 +387,27 @@ async fn udp_flow_relay(
                 break; // 首下行窗口内无下行 → 快拆释放 sid
             }
 
+            // 优先消费缓存包 (非 WG 首包 / WG 探测回落缓存), 再等 rx 新包。
+            let recv_fut = async {
+                if let Some(v) = prefetched.pop_front() {
+                    Some(v)
+                } else {
+                    match tokio::time::timeout(to, rx.recv()).await {
+                        Ok(Some(v)) => Some(v),
+                        _ => None,
+                    }
+                }
+            };
             tokio::select! {
                 _ = conn_abort.notified() => {
                     tracing::info!("[TUN-UDP] Mux 会话 #{} 被主动切断", cid);
                     close_reason = "Aborted";
                     break;
                 }
-                res = tokio::time::timeout(to, rx.recv()) => {
-                    let (_src, _dst, payload) = match res {
-                        Ok(Some(v)) => v,
-                        _ => break,
+                pkt = recv_fut => {
+                    let (_src, _dst, payload) = match pkt {
+                        Some(v) => v,
+                        None => break,
                     };
 
                     let frame = match &target_domain {
@@ -424,9 +472,13 @@ async fn udp_flow_relay(
     let dn = async move {
         let mut sent: u64 = 0;
         loop {
-            let (_src, _dst, payload) = match tokio::time::timeout(UDP_IDLE, rx.recv()).await {
-                Ok(Some(v)) => v,
-                _ => break,
+            // 优先消费缓存包 (非 WG 首包 / WG 探测回落缓存), 再等 rx 新包。
+            let (_src, _dst, payload) = match prefetched.pop_front() {
+                Some(v) => v,
+                None => match tokio::time::timeout(UDP_IDLE, rx.recv()).await {
+                    Ok(Some(v)) => v,
+                    _ => break,
+                },
             };
             let mut batch = match build_frame(&target_domain, target_ip, key.dst_port, &payload) {
                 Some(f) => f,
@@ -649,6 +701,17 @@ fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+/// UDP 校验和零值映射 (RFC 768 / RFC 8200 §8.1): 校验和计算结果为 `0x0000` 时
+/// 必须按 `0xFFFF` 发送 (0 表示"未计算校验和"); IPv6 下内核会静默丢弃零校验和
+/// 的 UDP 包。此处统一映射。
+#[inline]
+fn udp_checksum_nonzero(data: &[u8]) -> u16 {
+    match checksum(data) {
+        0 => 0xFFFF,
+        c => c,
+    }
+}
+
 fn build_ipv4_udp(
     src: std::net::SocketAddrV4,
     dst: std::net::SocketAddrV4,
@@ -689,7 +752,7 @@ fn build_ipv4_udp(
     pseudo.push(17);
     pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
     pseudo.extend_from_slice(&u[..udp_len]);
-    let csum = checksum(&pseudo);
+    let csum = udp_checksum_nonzero(&pseudo);
     pkt[20 + 6..20 + 8].copy_from_slice(&csum.to_be_bytes());
     pkt
 }
@@ -727,7 +790,7 @@ fn build_ipv6_udp(
     pseudo.extend_from_slice(&(udp_len as u32).to_be_bytes());
     pseudo.extend_from_slice(&[0u8, 0, 0, 17]);
     pseudo.extend_from_slice(&u[..udp_len]);
-    let csum = checksum(&pseudo);
+    let csum = udp_checksum_nonzero(&pseudo);
     pkt[40 + 6..40 + 8].copy_from_slice(&csum.to_be_bytes());
     pkt
 }
@@ -853,9 +916,136 @@ pub fn parse_udp_datagram(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, &[u8])>
     }
 }
 
+/// 精确识别 QUIC Initial 首包 (零误伤 UDP 443 上的 WireGuard 等非 QUIC 协议):
+/// RFC 9000 §14.1 要求客户端 Initial 数据报填充至 ≥ 1200B, 而 WireGuard 握手首包
+/// 恒为 148B; Long Header (0x80) + Fixed Bit (0x40) 要求排除 WireGuard Type 1–4
+/// (首字节 1..=4, 高两位恒为 0)。再按版本号 (v1/v2/draft/GREASE) 校验包类型与
+/// DCID/SCID 长度合法性 (RFC 9000 §17.2: CID 最大 20B)。
+pub(crate) fn is_quic_initial(payload: &[u8]) -> bool {
+    // RFC 9000 §14.1: 客户端 QUIC Initial 数据报必须填充至 ≥ 1200B。
+    if payload.len() < 1200 {
+        return false;
+    }
+    let b0 = payload[0];
+    // Long Header (0x80) 与 Fixed Bit (0x40) 必须同为 1。
+    if (b0 & 0xC0) != 0xC0 {
+        return false;
+    }
+    let ver = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let pkt_type = (b0 & 0x30) >> 4;
+    match ver {
+        // QUIC v1 (RFC 9000 §17.2): pkt_type 0 = Initial。
+        0x0000_0001 => {
+            if pkt_type != 0 {
+                return false;
+            }
+        }
+        // QUIC v2 (RFC 9369 §3.2): pkt_type 1 = Initial。
+        0x6B33_43CF => {
+            if pkt_type != 1 {
+                return false;
+            }
+        }
+        // IETF draft 版本 (如 draft-29): 按 v1 规则 pkt_type 0 = Initial。
+        v if (v & 0xFFFF_FF00) == 0xFF00_0000 => {
+            if pkt_type != 0 {
+                return false;
+            }
+        }
+        // GREASE 版本 (RFC 9000 §15): 放行。
+        v if (v & 0x0F0F_0F0F) == 0x0A0A_0A0A => {}
+        // 其他版本号一律拒绝。
+        _ => return false,
+    }
+    // DCID/SCID 长度合法且不越界 (RFC 9000 §17.2: 最大 20B)。
+    let dcid_len = payload[5] as usize;
+    if dcid_len > 20 || 6 + dcid_len >= payload.len() {
+        return false;
+    }
+    let scid_len = payload[6 + dcid_len] as usize;
+    if scid_len > 20 || 7 + dcid_len + scid_len > payload.len() {
+        return false;
+    }
+    true
+}
+
+/// WireGuard Handshake Initiation (Type 1) 精确识别: 消息类型 `0x01` + 3 保留字节恒零,
+/// 总长恰为 148B (wireguard-go / wireproxy 发起连接时发送的标准 WG 握手首包)。
+/// 用于精准识别裸 IP WG 流, 避免误判 QUIC/DTLS 等其他协议。
+pub(crate) fn is_wireguard_handshake_initiation(payload: &[u8]) -> bool {
+    payload.len() == 148 && payload[..4] == [0x01, 0x00, 0x00, 0x00]
+}
+
+/// WireGuard 握手回包识别: Type 2 (92B, `0x02`+3 保留字节零) 或
+/// Type 3 Cookie Reply (64B, `0x03`+3 保留字节零)。仅这两类视为合法直连探测回包。
+pub(crate) fn is_wireguard_handshake_reply(payload: &[u8]) -> bool {
+    (payload.len() == 92 && payload[..4] == [0x02, 0x00, 0x00, 0x00])
+        || (payload.len() == 64 && payload[..4] == [0x03, 0x00, 0x00, 0x00])
+}
+
+/// 是否尝试 WireGuard 直连探测: 仅当同时满足——
+/// ① 默认规则决策走代理 (`DecisionSource::Default`, 非用户 Rule / GlobalMode);
+/// ② 目标非 Fake-IP (裸 IP 端点, 避免对域名做直连探测造成 DNS 泄露);
+/// ③ 首包为标准 WireGuard Handshake Initiation (Type 1)。
+/// Block / 用户自定义规则 / Global Proxy 模式均严格尊重, 不探测。
+pub(crate) fn should_try_wireguard_direct_probe(
+    action: crate::direct::RuleAction,
+    source: crate::direct::DecisionSource,
+    is_fake_ip: bool,
+    first_payload: &[u8],
+) -> bool {
+    action == crate::direct::RuleAction::Proxy
+        && source == crate::direct::DecisionSource::Default
+        && !is_fake_ip
+        && is_wireguard_handshake_initiation(first_payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 构造 QUIC Initial 首包: b0 含 Long Header + Fixed Bit, 4B 大端版本号, DCID/SCID。
+    fn quic_initial_pkt(b0: u8, ver: u32, dcid_len: usize, scid_len: usize) -> Vec<u8> {
+        let mut p = vec![0u8; 1200];
+        p[0] = b0;
+        p[1..5].copy_from_slice(&ver.to_be_bytes());
+        p[5] = dcid_len as u8;
+        p[6 + dcid_len] = scid_len as u8;
+        p
+    }
+
+    #[test]
+    fn test_is_quic_initial_matches_quic_and_ignores_wireguard() {
+        // QUIC v1 Initial → true
+        assert!(is_quic_initial(&quic_initial_pkt(0xC0, 0x0000_0001, 8, 8)));
+        // QUIC v2 Initial → true (RFC 9369 §3.2: pkt_type=1)
+        assert!(is_quic_initial(&quic_initial_pkt(0xD0, 0x6B33_43CF, 8, 0)));
+        // QUIC draft-29 (GREASE 前缀版本段) Initial → true
+        assert!(is_quic_initial(&quic_initial_pkt(0xC0, 0xFF00_001D, 8, 0)));
+        // QUIC GREASE 版本 (RFC 9000 §15) → 放行
+        assert!(is_quic_initial(&quic_initial_pkt(0xC0, 0x1A2A_3A4A, 8, 0)));
+
+        // WireGuard Handshake Initiation (148B, Type 1) → false
+        let mut wg_hs = vec![0u8; 148];
+        wg_hs[0] = 0x01;
+        assert!(!is_quic_initial(&wg_hs));
+        // WireGuard Transport Data (1280B, Type 4, 头部像 QUIC 也不放行) → false
+        let mut wg_td = vec![0u8; 1280];
+        wg_td[0] = 0x04;
+        wg_td[1..5].copy_from_slice(&1u32.to_be_bytes());
+        assert!(!is_quic_initial(&wg_td));
+        // 短包 (< 1200B) 哪怕头部像 QUIC v1 Initial → false
+        let mut short = quic_initial_pkt(0xC0, 0x0000_0001, 8, 8);
+        short.truncate(1199);
+        assert!(!is_quic_initial(&short));
+        // DCID > 20 → false
+        assert!(!is_quic_initial(&quic_initial_pkt(
+            0xC0,
+            0x0000_0001,
+            21,
+            0
+        )));
+    }
 
     /// 构造一个标准 DNS 查询 IP 包 (IPv4, 从 10.99.0.2:53421 到 198.18.0.1:53)
     fn dns_query_pkt() -> Vec<u8> {
@@ -969,6 +1159,228 @@ mod tests {
             "UDP 连接 abort 必须可被 close_connection 立即唤醒并终止"
         );
     }
+
+    #[test]
+    fn test_direct_udp_bind_addr_matches_ip_family() {
+        // IPv4 目标绑 0.0.0.0:0；IPv6 目标必须绑 [::]:0，否则 IPv6 send_to 报 EINVAL/EAFNOSUPPORT
+        assert_eq!(
+            direct_udp_bind_addr("198.51.100.1".parse().unwrap()),
+            "0.0.0.0:0"
+        );
+        assert_eq!(
+            direct_udp_bind_addr("2001:db8::1".parse().unwrap()),
+            "[::]:0"
+        );
+    }
+
+    #[test]
+    fn test_wireguard_handshake_detection() {
+        // Type 1 Handshake Initiation: 148B + 首 4 字节 01 00 00 00
+        let mut wg1 = vec![0u8; 148];
+        wg1[0] = 0x01;
+        assert!(is_wireguard_handshake_initiation(&wg1));
+        // 长度错误 (147 / 149) → false
+        let mut short = wg1.clone();
+        short.truncate(147);
+        assert!(!is_wireguard_handshake_initiation(&short));
+        let mut long = wg1.clone();
+        long.push(0);
+        assert!(!is_wireguard_handshake_initiation(&long));
+        // 保留字节非零 → false
+        let mut bad_reserved = wg1.clone();
+        bad_reserved[1] = 0xFF;
+        assert!(!is_wireguard_handshake_initiation(&bad_reserved));
+        // Type 4 Transport Data (1280B) → false
+        let mut wg4 = vec![0u8; 1280];
+        wg4[0] = 0x04;
+        assert!(!is_wireguard_handshake_initiation(&wg4));
+
+        // Type 2 Handshake Response: 92B + 首 4 字节 02 00 00 00
+        let mut wg2 = vec![0u8; 92];
+        wg2[0] = 0x02;
+        assert!(is_wireguard_handshake_reply(&wg2));
+        // Type 3 Cookie Reply: 64B + 首 4 字节 03 00 00 00
+        let mut wg3 = vec![0u8; 64];
+        wg3[0] = 0x03;
+        assert!(is_wireguard_handshake_reply(&wg3));
+        // 长度错误 → false
+        let mut wg2_bad = wg2.clone();
+        wg2_bad.truncate(91);
+        assert!(!is_wireguard_handshake_reply(&wg2_bad));
+        let mut wg3_bad = wg3.clone();
+        wg3_bad.truncate(63);
+        assert!(!is_wireguard_handshake_reply(&wg3_bad));
+        // 保留字节非零 → false
+        let mut wg2_bad_reserved = vec![0u8; 92];
+        wg2_bad_reserved[0] = 0x02;
+        wg2_bad_reserved[3] = 0x01;
+        assert!(!is_wireguard_handshake_reply(&wg2_bad_reserved));
+        // Type 1 / Type 4 不是回包 → false
+        assert!(!is_wireguard_handshake_reply(&wg1));
+        assert!(!is_wireguard_handshake_reply(&wg4));
+
+        // QUIC Initial (≥1200B 长头) 不得误判为 WG 握手包
+        let quic = quic_initial_pkt(0xC0, 0x0000_0001, 8, 8);
+        assert!(!is_wireguard_handshake_initiation(&quic));
+        assert!(!is_wireguard_handshake_reply(&quic));
+    }
+
+    #[test]
+    fn test_should_try_wireguard_direct_probe_boundaries() {
+        use crate::direct::{DecisionSource, RuleAction};
+
+        let mut wg1 = vec![0u8; 148];
+        wg1[0] = 0x01;
+
+        // Default + Proxy + 裸 IP + WG Type 1 → 探测
+        assert!(should_try_wireguard_direct_probe(
+            RuleAction::Proxy,
+            DecisionSource::Default,
+            false,
+            &wg1
+        ));
+
+        // Global Proxy / 用户规则 / 直连 / 阻断 → 一律不探测
+        assert!(!should_try_wireguard_direct_probe(
+            RuleAction::Proxy,
+            DecisionSource::GlobalMode,
+            false,
+            &wg1
+        ));
+        assert!(!should_try_wireguard_direct_probe(
+            RuleAction::Proxy,
+            DecisionSource::Rule,
+            false,
+            &wg1
+        ));
+        assert!(!should_try_wireguard_direct_probe(
+            RuleAction::Direct,
+            DecisionSource::Default,
+            false,
+            &wg1
+        ));
+        assert!(!should_try_wireguard_direct_probe(
+            RuleAction::Block,
+            DecisionSource::Default,
+            false,
+            &wg1
+        ));
+        // Fake-IP 域名 → 一律不探测 (防 DNS 泄露)
+        assert!(!should_try_wireguard_direct_probe(
+            RuleAction::Proxy,
+            DecisionSource::Default,
+            true,
+            &wg1
+        ));
+        // 非 WG 载荷 (长度同但头部不符) → 不探测
+        let not_wg = vec![0xAAu8; 148];
+        assert!(!should_try_wireguard_direct_probe(
+            RuleAction::Proxy,
+            DecisionSource::Default,
+            false,
+            &not_wg
+        ));
+    }
+
+    #[test]
+    fn test_udp_checksum_nonzero_maps_zero_to_ffff() {
+        // 构造 ones-complement 和恰为 0xFFFF 的输入 → 原始校验和为 0x0000
+        assert_eq!(
+            checksum(&[0xFF, 0xFF]),
+            0x0000,
+            "前置: 该输入的原始校验和应为 0"
+        );
+        // RFC 768 / RFC 8200 §8.1: 0x0000 必须按 0xFFFF 发送
+        assert_eq!(udp_checksum_nonzero(&[0xFF, 0xFF]), 0xFFFF);
+        // 普通输入 (校验和非零) 保持原值
+        assert_eq!(checksum(&[0x00, 0x01]), 0xFFFE);
+        assert_eq!(udp_checksum_nonzero(&[0x00, 0x01]), 0xFFFE);
+    }
+
+    #[tokio::test]
+    async fn test_wireguard_direct_probe_succeeds_and_falls_back() {
+        // 全程仅用 127.0.0.1 回环, 不涉及任何真实公网地址。
+
+        // ── 成功路径: 假 WG 服务端在回环上应答 Type 2 握手回包 → 探测返回 Success ──
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 1500];
+            if let Ok((n, from)) = server.recv_from(&mut buf).await {
+                assert!(
+                    is_wireguard_handshake_initiation(&buf[..n]),
+                    "假服务端应能识别 WG Type 1 握手首包"
+                );
+                let mut reply = vec![0u8; 92];
+                reply[0] = 0x02; // Type 2 Handshake Response
+                server.send_to(&reply, from).await.unwrap();
+            }
+        });
+
+        let mut wg1 = vec![0u8; 148];
+        wg1[0] = 0x01;
+        let (_tx, mut rx) = tokio::sync::mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(4);
+        let outcome = wg_direct_probe(
+            server_addr,
+            direct_udp_bind_addr(server_addr.ip()),
+            &wg1,
+            &mut rx,
+            WG_DIRECT_PROBE_TIMEOUT,
+        )
+        .await;
+        match outcome {
+            WgProbeOutcome::Success { reply, .. } => {
+                assert_eq!(reply.len(), 92);
+                assert!(is_wireguard_handshake_reply(&reply));
+            }
+            other => panic!("服务端应答 Type 2 时应命中 Success, 实际: {other:?}"),
+        }
+        server_task.await.unwrap();
+
+        // ── 回落路径: 静默服务端 + 探测期 rx 到达一个新数据报 → 窗口到期返回 Fallback 且缓存该包 ──
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let keep_blackhole_alive = blackhole; // 保持绑定但永不读写 → 模拟吞包不回应的链路
+        let (tx, mut rx2) = tokio::sync::mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(4);
+        // 预注入一个数据报到 rx (模拟探测期客户端重传/后续包): rx.recv 在探测
+        // 首轮即命中, 转发到直连 socket 后被缓存; 随后窗口到期无回包 → Fallback
+        // (buffered 携该包, 供代理路径补发)。
+        tx.send((
+            "127.0.0.1:40000".parse().unwrap(),
+            blackhole_addr,
+            vec![0xAAu8; 32],
+        ))
+        .await
+        .unwrap();
+        let outcome = wg_direct_probe(
+            blackhole_addr,
+            direct_udp_bind_addr(blackhole_addr.ip()),
+            &wg1,
+            &mut rx2,
+            // 测试用短窗口验证 deadline 分支; 生产使用 WG_DIRECT_PROBE_TIMEOUT。
+            Duration::from_millis(400),
+        )
+        .await;
+        match outcome {
+            WgProbeOutcome::Fallback { buffered } => {
+                assert_eq!(buffered.len(), 1, "探测期新到的数据报应被缓存以便代理补发");
+                assert_eq!(buffered[0].2, vec![0xAAu8; 32]);
+            }
+            other => panic!("无回包时应命中 Fallback, 实际: {other:?}"),
+        }
+        drop(keep_blackhole_alive);
+    }
+}
+
+/// 按目标 IP 地址族选择直连 UDP socket 绑定地址 (IPv6 目标必须绑 `[::]:0`,
+/// 否则 Linux/Android 上 `0.0.0.0:0` 对 IPv6 `send_to` 必报 EINVAL/EAFNOSUPPORT)。
+#[inline]
+fn direct_udp_bind_addr(target_ip: IpAddr) -> &'static str {
+    if target_ip.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    }
 }
 
 /// 直连 UDP 流: protect UDP socket 直接收发 (回程构 IP 包写 TUN)。
@@ -980,7 +1392,7 @@ async fn udp_flow_direct(
     engine: Arc<Engine>,
     key: FlowKey,
     reverse_domain: Option<String>,
-    mut rx: tokio::sync::mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>,
+    rx: tokio::sync::mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>,
     matched_rule: String,
     source: crate::direct::DecisionSource,
 ) -> Option<tokio::sync::mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>> {
@@ -1032,7 +1444,7 @@ async fn udp_flow_direct(
         format!("{}:{}", target_ip, key.dst_port)
     };
 
-    let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+    let sock = match tokio::net::UdpSocket::bind(direct_udp_bind_addr(target_ip)).await {
         Ok(s) => s,
         Err(_) => return None,
     };
@@ -1040,7 +1452,6 @@ async fn udp_flow_direct(
     crate::protect::protect(std::os::unix::io::AsRawFd::as_raw_fd(&sock));
 
     let dst = SocketAddr::new(target_ip, key.dst_port);
-    let client = SocketAddr::new(key.src, key.src_port);
     debug!("[TUN-UDP/direct] 新流 {} → {}", fmt_flow(&key), dst);
 
     let (cid, conn_up, conn_down, conn_abort) = crate::monitor::record_conn_start_with_app(
@@ -1060,7 +1471,60 @@ async fn udp_flow_direct(
             crate::monitor::update_conn_app(cid, pkg);
         }
     });
-    let sock_rc = std::sync::Arc::new(sock);
+    let (sent, recv, close_reason) = run_direct_udp_relay(
+        stack,
+        std::sync::Arc::new(sock),
+        rx,
+        key,
+        dst,
+        DirectFlowHandles {
+            cid,
+            up_bytes: conn_up,
+            down_bytes: conn_down,
+            abort: conn_abort,
+        },
+    )
+    .await;
+    debug!(
+        "[TUN-UDP/direct] {} 关闭 (↑{} ↓{}, 原因: {})",
+        fmt_flow(&key),
+        human_bytes(sent),
+        human_bytes(recv),
+        close_reason
+    );
+    None
+}
+
+/// 直连 UDP 流监控句柄组 (由 `monitor::record_conn_start_with_app` 返回,
+/// [`run_direct_udp_relay`] 两方向共享与最终记账)。
+struct DirectFlowHandles {
+    cid: u64,
+    up_bytes: Arc<AtomicU64>,
+    down_bytes: Arc<AtomicU64>,
+    abort: Arc<tokio::sync::Notify>,
+}
+
+/// 通用双向直连 UDP 中继 (`udp_flow_direct` 与 WireGuard 直连探测成功路径共用):
+/// - 下行: rx → `send_to(send_dst)`;
+/// - 上行: `recv_from` → 构回程 IP 包 (src=`key.dst:port`, dst=`key.src:port`) → 写 TUN。
+///
+/// 两方向共享活跃时间戳与 [`UDP_IDLE`]: 只要任一方向仍有收发, 另一方向的空闲超时
+/// 就不拆整条流; 任一方向结束即刻退出整个流 (触发 FlowGuard 清理流表槽位与 UDP fd);
+/// 记账读共享原子计数。返回 (上行字节, 下行字节, 关闭原因)。
+async fn run_direct_udp_relay(
+    stack: Arc<TunStack>,
+    sock: Arc<tokio::net::UdpSocket>,
+    mut rx: tokio::sync::mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>,
+    key: FlowKey,
+    send_dst: SocketAddr,
+    handles: DirectFlowHandles,
+) -> (u64, u64, &'static str) {
+    let DirectFlowHandles {
+        cid,
+        up_bytes,
+        down_bytes,
+        abort,
+    } = handles;
 
     // 双向共享活跃时间戳: 只要任一方向仍有收发, 另一方向的空闲超时就不拆整条流;
     // 两方向都静默满 UDP_IDLE 才判空闲超时 (修复 tokio::join! 下空闲方向最长挂
@@ -1071,9 +1535,8 @@ async fn udp_flow_direct(
     let last_active_ms_up = Arc::clone(&last_active_ms);
 
     // 下行: 客户端 → 目标
-    let dn_sock = sock_rc.clone();
-    let dn_dst = dst;
-    let up_atomic = conn_up.clone();
+    let dn_sock = Arc::clone(&sock);
+    let up_atomic = up_bytes.clone();
     let dn = async move {
         let mut n_sent: u64 = 0;
         loop {
@@ -1090,7 +1553,7 @@ async fn udp_flow_direct(
                     break;
                 }
             };
-            if dn_sock.send_to(&payload, dn_dst).await.is_err() {
+            if dn_sock.send_to(&payload, send_dst).await.is_err() {
                 break;
             }
             last_active_ms_dn.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -1102,11 +1565,11 @@ async fn udp_flow_direct(
         n_sent
     };
 
-    // 上行: 目标 → 客户端 (构回程 IP 包，源地址填回客户端期望的 key.dst 虚拟地址或真实地址)
-    let up_sock = sock_rc.clone();
-    let up_client = client;
+    // 上行: 目标 → 客户端 (构回程 IP 包，源地址填回客户端期望的 key.dst 虚拟地址)
+    let up_sock = Arc::clone(&sock);
+    let up_client = SocketAddr::new(key.src, key.src_port);
     let up_dst = SocketAddr::new(key.dst, key.dst_port);
-    let down_atomic = conn_down.clone();
+    let down_atomic = down_bytes.clone();
     let up = async move {
         let mut n_recv: u64 = 0;
         let mut buf = vec![0u8; 65536];
@@ -1126,7 +1589,7 @@ async fn udp_flow_direct(
                 }
             };
             last_active_ms_up.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-            // 回程: src = 原目标 (key.dst), dst = 客户端 (key.src)
+            // 回程: src = 原目标, dst = 客户端
             if let Some(pkt) = build_reply_ip_public(up_dst, up_client, &buf[..n]) {
                 stack.write_raw(&pkt);
             }
@@ -1142,20 +1605,215 @@ async fn udp_flow_direct(
     // FlowGuard::drop 释放流表槽位与 UDP fd, 不再等另一方向再挂一个 UDP_IDLE;
     // 统计值直接读共享原子计数, 不依赖已析构的方向局部计数。
     let (sent, recv, close_reason) = tokio::select! {
-        _ = conn_abort.notified() => {
+        _ = abort.notified() => {
             tracing::info!("[TUN-UDP/direct] 直连流 #{} 被主动切断", cid);
-            (conn_up.load(Ordering::Relaxed), conn_down.load(Ordering::Relaxed), "Aborted")
+            (up_bytes.load(Ordering::Relaxed), down_bytes.load(Ordering::Relaxed), "Aborted")
         }
-        _ = dn => (conn_up.load(Ordering::Relaxed), conn_down.load(Ordering::Relaxed), "Closed"),
-        _ = up => (conn_up.load(Ordering::Relaxed), conn_down.load(Ordering::Relaxed), "Closed"),
+        _ = dn => (up_bytes.load(Ordering::Relaxed), down_bytes.load(Ordering::Relaxed), "Closed"),
+        _ = up => (up_bytes.load(Ordering::Relaxed), down_bytes.load(Ordering::Relaxed), "Closed"),
     };
     crate::monitor::record_conn_close(cid, sent, recv, close_reason);
-    debug!(
-        "[TUN-UDP/direct] {} 关闭 (↑{} ↓{}, 原因: {})",
-        fmt_flow(&key),
-        human_bytes(sent),
-        human_bytes(recv),
-        close_reason
-    );
-    None
+    (sent, recv, close_reason)
+}
+
+/// WireGuard 直连探测结果 (socket 阶段, 不依赖 TunStack, 便于单测)。
+#[derive(Debug)]
+enum WgProbeOutcome {
+    /// 探测成功: 直连 socket + 握手回包载荷 (调用方写回 TUN、登记监控并继续中继)。
+    Success {
+        sock: Arc<tokio::net::UdpSocket>,
+        reply: Vec<u8>,
+    },
+    /// 探测失败 (bind/发送失败 / 窗口到期无回包): 探测期缓存的数据报
+    /// (≤ [`WG_PROBE_BUFFER_CAP`] 个), 调用方需经代理路径补发。
+    Fallback {
+        buffered: Vec<(SocketAddr, SocketAddr, Vec<u8>)>,
+    },
+    /// rx 通道已关闭 (流被回收), 直接丢弃。
+    Closed,
+}
+
+/// WireGuard 直连探测 socket 阶段: 绑定地址族匹配的直连 UDP socket + protect →
+/// 将首包握手 Initiation 直发 `dst` → 在 `probe_timeout` 窗口内等待 `dst` 的合法
+/// WG 握手回包 (Type 2/3):
+/// - 收到合法回包 → [`WgProbeOutcome::Success`];
+/// - rx 有新包到达 → 先转发到直连 socket, 再缓存入 `buffered` 以便回落补发;
+///   rx 关闭 → [`WgProbeOutcome::Closed`];
+/// - 窗口到期无回包 / bind 或发送失败 → [`WgProbeOutcome::Fallback`] (调用方平滑回落代理路径)。
+async fn wg_direct_probe(
+    dst: SocketAddr,
+    bind_addr: &'static str,
+    first_payload: &[u8],
+    rx: &mut tokio::sync::mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>,
+    probe_timeout: Duration,
+) -> WgProbeOutcome {
+    // 1) 绑定地址族匹配的直连 UDP socket (IPv6 目标必须绑 [::]:0) + protect 绕过 TUN
+    // (否则 UDP 又被卷回 TUN 造成环路)。
+    let sock = match tokio::net::UdpSocket::bind(bind_addr).await {
+        Ok(s) => s,
+        Err(e) => {
+            debug!("[TUN-UDP/wg-probe] 直连绑定失败 ({e}), 回落代理路径");
+            return WgProbeOutcome::Fallback {
+                buffered: Vec::new(),
+            };
+        }
+    };
+    crate::protect::protect(std::os::unix::io::AsRawFd::as_raw_fd(&sock));
+    let sock = Arc::new(sock);
+
+    // 2) 首包握手 Initiation 直发。
+    if sock.send_to(first_payload, dst).await.is_err() {
+        debug!("[TUN-UDP/wg-probe] 直连发送失败, 回落代理路径");
+        return WgProbeOutcome::Fallback {
+            buffered: Vec::new(),
+        };
+    }
+
+    // 3) 探测窗口内等待合法握手回包。rx 新包先转发到直连 socket, 再缓存以便
+    //    回落补发 (防止回落代理时丢包)。
+    let mut buffered: Vec<(SocketAddr, SocketAddr, Vec<u8>)> = Vec::new();
+    let mut probe_buf = vec![0u8; 1500];
+    let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + probe_timeout);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            res = sock.recv_from(&mut probe_buf) => match res {
+                Ok((n, from)) if from == dst && is_wireguard_handshake_reply(&probe_buf[..n]) => {
+                    return WgProbeOutcome::Success {
+                        sock,
+                        reply: probe_buf[..n].to_vec(),
+                    };
+                }
+                Ok(_) => {
+                    // 非目标源或非 WG 包: 忽略, 继续窗口内等待。
+                }
+                Err(e) => {
+                    debug!("[TUN-UDP/wg-probe] recv_from 出错 ({e}), 回落代理路径");
+                    return WgProbeOutcome::Fallback { buffered };
+                }
+            },
+            res = rx.recv() => match res {
+                Some((src, dst_addr, payload)) => {
+                    // 探测期新包到达: 先转发到直连 socket; 发送失败立即回落 (缓存此包补发)。
+                    if sock.send_to(&payload, dst).await.is_err() {
+                        buffered.push((src, dst_addr, payload));
+                        return WgProbeOutcome::Fallback { buffered };
+                    }
+                    if buffered.len() < WG_PROBE_BUFFER_CAP {
+                        buffered.push((src, dst_addr, payload));
+                    }
+                }
+                None => return WgProbeOutcome::Closed,
+            },
+            _ = &mut deadline => {
+                debug!(
+                    "[TUN-UDP/wg-probe] {}ms 内未收到合法 WG 握手回包, 回落代理路径",
+                    probe_timeout.as_millis()
+                );
+                return WgProbeOutcome::Fallback { buffered };
+            }
+        }
+    }
+}
+
+/// WireGuard 直连探测入口 (由 [`udp_flow_relay`] 代理路径调用)。
+/// - 返回 `None`: 直连已接管整个流 (探测成功并完成双向中继, 或 rx 已关闭);
+/// - 返回 `Some((buffered, rx))`: 探测失败, 调用方需将 `buffered` 经 Mirage 代理路径补发。
+async fn try_wireguard_direct_flow(
+    stack: Arc<TunStack>,
+    key: FlowKey,
+    first_pkt: (SocketAddr, SocketAddr, Vec<u8>),
+    mut rx: tokio::sync::mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>,
+) -> Option<(
+    Vec<(SocketAddr, SocketAddr, Vec<u8>)>,
+    tokio::sync::mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>,
+)> {
+    let dst = SocketAddr::new(key.dst, key.dst_port);
+    let client = SocketAddr::new(key.src, key.src_port);
+    let first_len = first_pkt.2.len() as u64;
+
+    let outcome = wg_direct_probe(
+        dst,
+        direct_udp_bind_addr(key.dst),
+        &first_pkt.2,
+        &mut rx,
+        WG_DIRECT_PROBE_TIMEOUT,
+    )
+    .await;
+
+    match outcome {
+        WgProbeOutcome::Closed => None,
+        WgProbeOutcome::Fallback { buffered } => {
+            debug!(
+                "[TUN-UDP/wg-probe] {} 直连探测未成功, 回落代理路径 (补发首包 + {} 缓存包)",
+                fmt_flow(&key),
+                buffered.len()
+            );
+            let mut replay = Vec::with_capacity(1 + buffered.len());
+            replay.push(first_pkt);
+            replay.extend(buffered);
+            Some((replay, rx))
+        }
+        WgProbeOutcome::Success { sock, reply } => {
+            // 握手回包写回 TUN (src = 原目标, dst = 客户端)。
+            if let Some(pkt) = build_reply_ip_public(dst, client, &reply) {
+                stack.write_raw(&pkt);
+            }
+            // 登记直连监控, 补记首包上下行字节, 异步包名归属。
+            let target_display = format!("{}:{}", key.dst, key.dst_port);
+            let (cid, conn_up, conn_down, conn_abort) = crate::monitor::record_conn_start_with_app(
+                "UDP",
+                &target_display,
+                &key.dst.to_string(),
+                "WireGuard Direct",
+                "DIRECT",
+                None,
+            );
+            let reply_len = reply.len() as u64;
+            conn_up.fetch_add(first_len, Ordering::Relaxed);
+            conn_down.fetch_add(reply_len, Ordering::Relaxed);
+            crate::monitor::add_up(first_len);
+            crate::monitor::add_down(reply_len);
+            let s_ip = key.src;
+            let s_port = key.src_port;
+            let d_ip = key.dst;
+            let d_port = key.dst_port;
+            tokio::task::spawn_blocking(move || {
+                if let Some(pkg) =
+                    crate::attribution::resolve_package(17, s_ip, s_port, d_ip, d_port)
+                {
+                    crate::monitor::update_conn_app(cid, pkg);
+                }
+            });
+            debug!(
+                "[TUN-UDP/wg-probe] {} 直连探测成功 (↑{} ↓{}), 接管后续双向中继",
+                fmt_flow(&key),
+                human_bytes(first_len),
+                human_bytes(reply_len)
+            );
+            // 复用通用双向直连中继 (共享 last_active_ms / UDP_IDLE / conn_abort) 直至流结束。
+            let (sent, recv, close_reason) = run_direct_udp_relay(
+                stack,
+                sock,
+                rx,
+                key,
+                dst,
+                DirectFlowHandles {
+                    cid,
+                    up_bytes: conn_up,
+                    down_bytes: conn_down,
+                    abort: conn_abort,
+                },
+            )
+            .await;
+            debug!(
+                "[TUN-UDP/wg-probe] {} 关闭 (↑{} ↓{}, 原因: {})",
+                fmt_flow(&key),
+                human_bytes(sent),
+                human_bytes(recv),
+                close_reason
+            );
+            None
+        }
+    }
 }

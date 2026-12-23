@@ -13,6 +13,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.mirage.android.R
+import com.mirage.android.core.CoreController
 import com.mirage.android.core.CoreManager
 import com.mirage.android.core.CoreSource
 import com.mirage.android.core.NativeLoader
@@ -309,7 +310,7 @@ class CoreManagerDialog(
         val b = binding ?: return
         val active = coreManager.getActiveCore()
         b.tvCurrentCoreName.text = active.name
-        val loadedVer = NativeLoader.getLoadedVersion().ifBlank { active.version }
+        val loadedVer = CoreController.getCoreVersion().ifBlank { NativeLoader.getLoadedVersion() }.ifBlank { active.version }
         b.tvCurrentCoreVersion.text = "$loadedVer (${active.abi})"
     }
 }

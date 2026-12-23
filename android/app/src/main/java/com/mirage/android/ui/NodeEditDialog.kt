@@ -1,7 +1,10 @@
 package com.mirage.android.ui
 
 import android.content.Context
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RadioButton
@@ -69,6 +72,25 @@ object NodeEditDialog {
             addView(sniInput)
         }
 
+        // 放在 manualBox 之外: 「粘贴链接」与「手工填写」两种模式下都可见可勾选。
+        val pfsCheckBox = CheckBox(ctx).apply {
+            text = ctx.getString(R.string.node_pfs_checkbox)
+            isChecked = existing?.pfs ?: false
+        }
+
+        // 粘贴的链接若已带 pfs 参数, 同步勾选框状态, 避免保存的 URI 与勾选框
+        // 脱节 (例如粘贴 ...&pfs=1 但勾选框仍停在未勾选)。
+        linkInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                val text = s?.toString().orEmpty()
+                if (Node.hasExplicitPfsParam(text)) {
+                    pfsCheckBox.isChecked = Node(uri = text).pfs
+                }
+            }
+        })
+
         radioGroup.setOnCheckedChangeListener { _, checkedId ->
             val manual = checkedId == radioManual.id
             manualBox.visibility = if (manual) View.VISIBLE else View.GONE
@@ -79,6 +101,7 @@ object NodeEditDialog {
         layout.addView(radioGroup)
         layout.addView(linkInput)
         layout.addView(manualBox)
+        layout.addView(pfsCheckBox)
 
         AlertDialog.Builder(ctx)
             .setTitle(if (existing == null) R.string.nodes_add else R.string.node_edit_title)
@@ -90,7 +113,7 @@ object NodeEditDialog {
                         Toast.makeText(ctx, R.string.node_uri_prefix_error, Toast.LENGTH_LONG).show()
                         return@setPositiveButton
                     }
-                    v
+                    Node.withPfs(v, pfsCheckBox.isChecked)
                 } else {
                     val server = serverInput.text.toString().trim()
                     val port = portInput.text.toString().trim().ifEmpty { "443" }
@@ -100,7 +123,7 @@ object NodeEditDialog {
                         Toast.makeText(ctx, R.string.node_required_fields, Toast.LENGTH_LONG).show()
                         return@setPositiveButton
                     }
-                    Node.uriOf(server, port, pwd, sni)
+                    Node.uriOf(server, port, pwd, sni, pfs = pfsCheckBox.isChecked)
                 }
                 onSave(uri, nameInput.text.toString().trim())
             }

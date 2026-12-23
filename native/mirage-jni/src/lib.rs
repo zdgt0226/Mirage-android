@@ -1207,9 +1207,9 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_version(
 ) -> jstring {
     jni_boundary!(std::ptr::null_mut(), {
         let v = format!(
-            "mirage-core {} / vendored {}",
+            "Mirage-rs {} (mirage-core {})",
+            mirage_core::UPSTREAM_PROTOCOL_VERSION,
             env!("CARGO_PKG_VERSION"),
-            mirage_core::PROTOCOL_SYNC.lines().nth(2).unwrap_or("")
         );
         env.new_string(v)
             .unwrap_or_else(|_| JString::from(JObject::null()))

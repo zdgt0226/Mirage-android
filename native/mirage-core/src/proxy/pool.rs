@@ -180,6 +180,10 @@ pub struct PoolStats {
     pub auth_tracker: AuthPauseTracker,
     pub last_sample_time: Option<Instant>,
     pub last_failure_time: Option<Instant>,
+    /// 本会话是否曾成功建连过 (凭据已验证)。
+    /// 从未成功过的冷池保留 5 次触发 auth_pause 的错误凭据保护;
+    /// 曾成功的活池偶发解密失败按普通网络失败处理, 不冻结补池。
+    pub has_ever_succeeded: bool,
 }
 
 impl Default for PoolStats {
@@ -197,6 +201,7 @@ impl PoolStats {
             auth_tracker: AuthPauseTracker::new(),
             last_sample_time: None,
             last_failure_time: None,
+            has_ever_succeeded: false,
         }
     }
 
@@ -207,6 +212,7 @@ impl PoolStats {
         self.latency_samples.push_back(ms);
         self.last_sample_time = Some(Instant::now());
         self.last_failure_time = None;
+        self.has_ever_succeeded = true;
         self.consecutive_failures = 0;
         let unpaused = self.auth_tracker.record_success();
         self.consecutive_auth_failures = self.auth_tracker.consecutive_auth_failures;
@@ -220,7 +226,11 @@ impl PoolStats {
     pub fn record_failure_typed(&mut self, is_auth: bool) -> bool {
         self.consecutive_failures += 1;
         self.last_failure_time = Some(Instant::now());
-        let just_paused = if is_auth {
+        // 仅认证类失败且本池从未成功过 (冷池) 才计入 auth_tracker:
+        // 已验证凭据的活池偶发解密失败多为 5G 分段/丢包触发服务端回落伪装站,
+        // 走普通失败路径 (递增 consecutive_failures → 普通退避 + 需求唤醒),
+        // 绝不冻结补池 5 分钟。
+        let just_paused = if is_auth && !self.has_ever_succeeded {
             self.auth_tracker.record_auth_failure(Instant::now())
         } else {
             self.auth_tracker.record_non_auth_failure();
@@ -367,6 +377,32 @@ mod stale_handle_tests {
         st.record_latency(42);
         assert_eq!(st.consecutive_failures, 0);
         assert!(st.is_healthy(), "一次成功建连后应恢复健康");
+    }
+
+    /// 冷池 (从未成功过) vs 活池 (凭据已验证) 的认证暂停语义:
+    /// 冷池连续 5 次认证失败仍触发 5 分钟 auth_pause (保留错误凭据保护);
+    /// 活池一次成功建连后, 偶发的 TIME_SYNC 解密失败 (5G 分段/丢包触发
+    /// 服务端回落伪装站所致) 绝不计入 auth 暂停, 只走普通失败退避。
+    #[test]
+    fn validated_pool_does_not_auth_pause_on_transient_decrypt_failure() {
+        // 冷池: has_ever_succeeded == false, 连续 5 次认证失败触发暂停
+        let mut cold = PoolStats::new();
+        assert!(!cold.has_ever_succeeded);
+        for _ in 0..5 {
+            cold.record_failure_typed(true);
+        }
+        assert!(cold.is_auth_paused(Instant::now()));
+
+        // 活池: 一次成功建连后凭据已验证, 再连续 6 次偶发"认证"失败
+        // 绝不触发 auth_pause, 仅递增普通失败计数
+        let mut live = PoolStats::new();
+        live.record_latency(50);
+        assert!(live.has_ever_succeeded);
+        for _ in 0..6 {
+            live.record_failure_typed(true);
+        }
+        assert!(!live.is_auth_paused(Instant::now()));
+        assert_eq!(live.consecutive_failures, 6);
     }
 }
 
@@ -788,6 +824,58 @@ pub struct WarmPool {
     /// On-Demand 并发拨号限流信号量: 防止瞬时突发 (如 20 张图片) 同时发起 20 条 TLS
     /// 握手 (thundering herd)。上限取 clamp(pool_size, 4, 16), 兼顾图片秒开与平滑。
     on_demand_sem: Arc<tokio::sync::Semaphore>,
+}
+
+/// 隧道 socket 重传硬上限 (毫秒): 发送队列非空时 Linux 内核会停止发送 Keepalive 探测,
+/// 退回 `tcp_retries2` 指数退避重传 (最长可达 13–30 分钟)。配合 IM 长连接 900s 空闲
+/// 超时, 一旦蜂窝 CGNAT 静默掉表或息屏后半开, 发送消息会一直卡在「发送中/等待」。
+/// 12s 硬上限保证未确认数据在用户可感知的一拍内失败换隧道。
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TUNNEL_TCP_USER_TIMEOUT_MS: libc::c_int = 12_000;
+
+/// 给隧道 TCP socket 设置 KeepAlive 与重传硬上限参数:
+/// KeepAlive 15s 探测 / 5s 间隔 / 3 次重试 (击穿 30s CGNAT 静默掉表阈值) +
+/// TCP_USER_TIMEOUT 12s (发送队列非空时未确认数据重传的硬上限)。
+#[cfg(unix)]
+fn apply_tunnel_tcp_timeouts(raw_fd: libc::c_int) {
+    // SAFETY: raw_fd 是调用方持有的有效 socket fd, setsockopt 仅写入内核套接字选项。
+    unsafe {
+        let idle: libc::c_int = 15;
+        libc::setsockopt(
+            raw_fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            &idle as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&idle) as libc::socklen_t,
+        );
+        let intvl: libc::c_int = 5;
+        libc::setsockopt(
+            raw_fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            &intvl as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&intvl) as libc::socklen_t,
+        );
+        let cnt: libc::c_int = 3;
+        libc::setsockopt(
+            raw_fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            &cnt as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&cnt) as libc::socklen_t,
+        );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let user_timeout: libc::c_int = TUNNEL_TCP_USER_TIMEOUT_MS;
+            libc::setsockopt(
+                raw_fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &user_timeout as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&user_timeout) as libc::socklen_t,
+            );
+        }
+    }
 }
 
 impl WarmPool {
@@ -1232,7 +1320,8 @@ impl WarmPool {
             }
             Err(_) => {
                 tracing::warn!("TIME_SYNC: 等待服务端时间帧超时 (3s), 放弃建连 (fail-closed)");
-                return Err(AuthFailure("TIME_SYNC 等待超时 (3s)".to_string()).into());
+                // 网络超时不是认证失败, 不得计入 auth_tracker 的认证失败计数
+                anyhow::bail!("TIME_SYNC 等待超时 (3s)");
             }
         };
 
@@ -1305,42 +1394,23 @@ impl WarmPool {
             }?;
             let raw_fd = sock.as_raw_fd();
             // 启用 TCP KeepAlive 并显式指定移动蜂窝网 NAT 活跃参数 (15s 探测, 5s 间隔, 3次重试, 击穿 30s CGNAT 阈值)
+            // + TCP_USER_TIMEOUT 12s 重传硬上限 (详见 apply_tunnel_tcp_timeouts)
             let _ = sock.set_keepalive(true);
             #[cfg(unix)]
-            unsafe {
-                let idle: libc::c_int = 15;
-                libc::setsockopt(
-                    raw_fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_KEEPIDLE,
-                    &idle as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&idle) as libc::socklen_t,
-                );
-                let intvl: libc::c_int = 5;
-                libc::setsockopt(
-                    raw_fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_KEEPINTVL,
-                    &intvl as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&intvl) as libc::socklen_t,
-                );
-                let cnt: libc::c_int = 3;
-                libc::setsockopt(
-                    raw_fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_KEEPCNT,
-                    &cnt as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&cnt) as libc::socklen_t,
-                );
+            {
+                apply_tunnel_tcp_timeouts(raw_fd);
                 // TCP MSS Clamping: 限制隧道 Socket 的 MSS，杜绝蜂窝网络 PMTU 黑洞
                 let mss: libc::c_int = if a.is_ipv4() { 1360 } else { 1340 };
-                libc::setsockopt(
-                    raw_fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_MAXSEG,
-                    &mss as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&mss) as libc::socklen_t,
-                );
+                // SAFETY: raw_fd 是调用方持有的有效 socket fd, setsockopt 仅写入内核套接字选项。
+                unsafe {
+                    libc::setsockopt(
+                        raw_fd,
+                        libc::IPPROTO_TCP,
+                        libc::TCP_MAXSEG,
+                        &mss as *const _ as *const libc::c_void,
+                        std::mem::size_of_val(&mss) as libc::socklen_t,
+                    );
+                }
             }
             // ⚠️ protect 必须在 connect 之前 (SO_MARK 影响路由选择)
             crate::protect::protect(raw_fd);
@@ -1501,7 +1571,10 @@ impl WarmPool {
     /// 从空闲队列中弹出一个未过期且健康的隧道 (0 延迟)。
     async fn pop_valid_tunnel(&self) -> Option<Tunnel> {
         let mut q = self.queue.lock().await;
-        while let Some(tunnel) = q.pop_front() {
+        // LIFO (pop_back): 优先派发最新鲜 (最近入队) 的隧道。队列最老一条已接近
+        // max_age (20–30s) 过期边缘, 易被蜂窝 CGNAT 静默掉表; 新隧道预期可用寿命
+        // 更长、派发给活跃业务的价值更高, 老隧道留给 sweeper 按 max_age 回收。
+        while let Some(tunnel) = q.pop_back() {
             if tunnel.created_at.elapsed().as_secs() > tunnel.max_age_sec {
                 tracing::debug!(
                     "Tunnel reached max age ({}s), gracefully closing",
@@ -1753,6 +1826,11 @@ impl WarmPool {
         };
         self.target_size.store(new_target, Ordering::Relaxed);
         self.notify.notify_waiters();
+        // 扩容/抬升水位 (如息屏缩容后亮屏扩回目标容量): 立即唤醒 builder 补池,
+        // 不干等 50ms 轮询或失败退避期满。
+        if size > old_max || new_target > cur {
+            self.demand_notify.notify_one();
+        }
         tracing::info!("[WarmPool] 动态调整连接池容量上限: {size} (原上限: {old_max}, 当前目标水位: {new_target})");
     }
 
@@ -1804,5 +1882,104 @@ mod rtt_sampling_tests {
     fn averages_samples_within_fresh_window() {
         let samples = [(100_000, 100), (120_000, 2_500), (12_000, 20_000)];
         assert_eq!(select_freshest_rtt_us(&samples), Some(110_000));
+    }
+}
+
+#[cfg(test)]
+mod warm_pool_dispatch_tests {
+    use super::*;
+
+    /// 建一对 loopback TCP 并包成 Tunnel (服务端静默不发数据 = 健康;
+    /// is_stale 只读裸 socket 就绪态, 不需真握手)。
+    async fn make_loopback_tunnel() -> (Tunnel, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (cr, cw) = client.into_split();
+        let (reader, writer) = create_crypto_pair(
+            TunnelRead::Tcp(cr),
+            TunnelWrite::Tcp(cw),
+            "pw",
+            &[0u8; 32],
+            &[1u8; 32],
+            true,
+        );
+        (Tunnel::new(reader, writer), server)
+    }
+
+    fn test_pool() -> WarmPool {
+        let cfg = Arc::new(PoolConfig {
+            server_host: "127.0.0.1".to_string(),
+            server_port: 8443,
+            password: "test".to_string(),
+            camouflage_host: "example.com".to_string(),
+            pool_size: 4,
+            underlying: None,
+            pfs: false,
+        });
+        let bs = Arc::new(BrutalState {
+            configured_rate: None,
+            current_rate: Arc::new(AtomicU64::new(0)),
+            base_rtt: None,
+            active_fds: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        });
+        WarmPool::new(cfg, bs)
+    }
+
+    /// LIFO 派发语义: 先入队的旧隧道与后入队的新隧道同在池中时,
+    /// pop_valid_tunnel 必须先弹出后入队的新隧道 (最新鲜、离 max_age 过期边缘最远),
+    /// 老隧道留在队列交 sweeper 回收。
+    #[tokio::test]
+    async fn pop_valid_tunnel_dispatches_freshest_first() {
+        let pool = test_pool();
+
+        // 先入队较旧隧道, 间隔 20ms 再入队较新隧道 (区分 created_at)。
+        let (old_tunnel, _old_server) = make_loopback_tunnel().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (new_tunnel, _new_server) = make_loopback_tunnel().await;
+        let new_created_at = new_tunnel.created_at;
+
+        let mut q = pool.queue.lock().await;
+        q.push_back(old_tunnel);
+        q.push_back(new_tunnel);
+        drop(q);
+
+        let popped = pool
+            .pop_valid_tunnel()
+            .await
+            .expect("池中应有健康隧道可弹出");
+        assert_eq!(
+            popped.created_at, new_created_at,
+            "LIFO: 应优先派发最后入队 (最新鲜) 的隧道"
+        );
+
+        pool.shutdown();
+    }
+
+    /// Linux 下给真实 TcpSocket 设置隧道超时参数后,
+    /// getsockopt 读回 TCP_USER_TIMEOUT 等于 12_000ms。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn tunnel_user_timeout_roundtrip_on_real_socket() {
+        use std::os::unix::io::AsRawFd;
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        apply_tunnel_tcp_timeouts(sock.as_raw_fd());
+
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: sock 持有有效 socket fd。
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(TCP_USER_TIMEOUT) 应成功");
+        assert_eq!(val, TUNNEL_TCP_USER_TIMEOUT_MS);
+        assert_eq!(TUNNEL_TCP_USER_TIMEOUT_MS, 12_000);
     }
 }

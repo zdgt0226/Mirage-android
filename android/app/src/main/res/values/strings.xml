@@ -268,6 +268,14 @@
     <string name="logs_cleared">日志已清空</string>
     <string name="logs_copied">已复制当前日志到剪贴板</string>
     <string name="logs_empty_copy">当前没有可复制的日志</string>
+    <string name="logs_entry_summary">查看、调节级别并导出运行日志与诊断包</string>
+    <string name="logs_level_btn">级别</string>
+    <string name="logs_level_title">设置内核日志级别</string>
+    <string name="logs_level_set">日志级别已切换为 %1$s</string>
+    <string name="logs_refresh_btn">刷新</string>
+    <string name="logs_clear_btn">清空</string>
+    <string name="logs_export_file">保存日志</string>
+    <string name="logs_saved">日志已保存</string>
     <string name="requests_copied">已复制最近请求流记录到剪贴板</string>
     <string name="requests_empty_copy">当前暂无请求流记录</string>
     <string name="diag_packing">正在打包生成诊断日志包...</string>
@@ -311,6 +319,10 @@
     <string name="node_link_copied">已复制节点链接</string>
     <string name="node_menu_test">测试延迟</string>
     <string name="node_menu_copy">复制链接</string>
+    <string name="node_menu_pfs_enable">启用 PFS</string>
+    <string name="node_menu_pfs_disable">关闭 PFS</string>
+    <string name="node_pfs_enabled">已为该节点启用 PFS</string>
+    <string name="node_pfs_disabled">已为该节点关闭 PFS</string>
     <string name="rule_menu_top">📌 置顶 (移至 #1)</string>
     <string name="rule_menu_up">⬆️ 上移一位</string>
     <string name="rule_menu_down">⬇️ 下移一位</string>
@@ -437,6 +449,7 @@
     <string name="node_port_hint">端口 (默认 443)</string>
     <string name="node_password_hint">密码</string>
     <string name="node_sni_hint">SNI 伪装域名 (如 www.apple.com)</string>
+    <string name="node_pfs_checkbox">启用前向保密 (PFS，须与服务端一致)</string>
     <string name="req_outbound_proxy">隧道代理</string>
     <string name="req_outbound_direct">直连</string>
     <string name="req_outbound_block">拦截</string>

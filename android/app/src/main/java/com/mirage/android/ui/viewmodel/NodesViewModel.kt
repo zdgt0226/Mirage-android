@@ -47,6 +47,14 @@ class NodesViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleNodePfs(index: Int): Boolean? {
+        val current = nodes.value.getOrNull(index) ?: return null
+        val enabled = !current.pfs
+        val updatedUri = Node.withPfs(current.uri, enabled)
+        updateNode(index, updatedUri, current.name)
+        return enabled
+    }
+
     fun deleteNode(index: Int) {
         nodeRepo.removeNode(index)
     }

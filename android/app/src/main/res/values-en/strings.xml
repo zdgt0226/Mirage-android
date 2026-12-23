@@ -267,6 +267,14 @@
     <string name="logs_cleared">Logs cleared</string>
     <string name="logs_copied">Logs copied to clipboard</string>
     <string name="logs_empty_copy">There are no logs to copy</string>
+    <string name="logs_entry_summary">View, adjust level and export logs or diagnostics</string>
+    <string name="logs_level_btn">Level</string>
+    <string name="logs_level_title">Set Core Log Level</string>
+    <string name="logs_level_set">Log level set to %1$s</string>
+    <string name="logs_refresh_btn">Refresh</string>
+    <string name="logs_clear_btn">Clear</string>
+    <string name="logs_export_file">Save Log</string>
+    <string name="logs_saved">Log saved</string>
     <string name="requests_copied">Recent requests copied to clipboard</string>
     <string name="requests_empty_copy">There are no requests to copy</string>
     <string name="diag_packing">Packing diagnostics…</string>
@@ -310,6 +318,10 @@
     <string name="node_link_copied">Node link copied</string>
     <string name="node_menu_test">Test latency</string>
     <string name="node_menu_copy">Copy link</string>
+    <string name="node_menu_pfs_enable">Enable PFS</string>
+    <string name="node_menu_pfs_disable">Disable PFS</string>
+    <string name="node_pfs_enabled">PFS enabled for this node</string>
+    <string name="node_pfs_disabled">PFS disabled for this node</string>
     <string name="rule_menu_top">📌 Move to top</string>
     <string name="rule_menu_up">⬆️ Move up</string>
     <string name="rule_menu_down">⬇️ Move down</string>
@@ -436,6 +448,7 @@
     <string name="node_port_hint">Port (default 443)</string>
     <string name="node_password_hint">Password</string>
     <string name="node_sni_hint">SNI domain (e.g. www.apple.com)</string>
+    <string name="node_pfs_checkbox">Enable Forward Secrecy (PFS, must match server)</string>
     <string name="req_outbound_proxy">Proxied</string>
     <string name="req_outbound_direct">Direct</string>
     <string name="req_outbound_block">Blocked</string>

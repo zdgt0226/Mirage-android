@@ -95,6 +95,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    private val createLogFileLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            lifecycleScope.launch {
+                val ok = com.mirage.android.core.LogExporter.savePlainLogToUri(this@MainActivity, uri)
+                val msg = if (ok) getString(R.string.logs_saved) else getString(R.string.diag_export_failed, "I/O")
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     private fun launchSoPicker() {
         pickSoLauncher.launch("*/*")
     }
@@ -208,6 +220,7 @@ class MainActivity : AppCompatActivity() {
                 onOpenTun = { SettingsActions.showTun(this) { bumpSettings() } },
                 onOpenCore = { showCoreManager() },
                 onOpenVersion = { SettingsActions.showVersion(this) { showCoreManager() } },
+                onOpenLogs = { SettingsActions.showLogs(this) { createLogFileLauncher.launch(com.mirage.android.core.LogExporter.defaultLogFileName()) } },
                 onBackup = { SettingsActions.showBackup(this) },
                 onRestore = { SettingsActions.showRestore(this) { bumpSettings() } },
             )

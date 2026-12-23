@@ -58,4 +58,5 @@ interface ICoreService {
     boolean updateNodes(String nodesJson);
     void registerCallback(ICoreCallback cb);
     void unregisterCallback(ICoreCallback cb);
+    String getCoreVersion();
 }
