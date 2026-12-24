@@ -1,6 +1,7 @@
 package com.mirage.android
 
 import com.mirage.android.core.LogExporter
+import com.mirage.android.core.NodeStore
 import com.mirage.android.data.model.Node
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
@@ -182,6 +183,91 @@ class NodeRedactionTest {
         // pfs 开关不改变脱敏结果
         assertEquals(Node.redact(uri), Node.redact(Node.withPfs(uri, true)))
     }
+
+    @Test
+    fun `密码含字面井号与问号时属性解析不截断`() {
+        // [ANDROID-12] 密码内含字面 '#' 与 '?': 必须以最后一个 '@' 拆凭据, 再在
+        // host 段内拆 fragment/query —— 旧实现按首个 '#'/'?' 拆会把密码截断、
+        // 并把 host 段误判掉。畸形字面量用 scheme 拼接防静态扫描误报。
+        val tricky = scheme + "p#ss?x@203.0.113.7:443?sni=example.com&pfs=1#Tag"
+        val node = Node(tricky)
+        assertEquals("p#ss?x", node.password)
+        assertEquals("203.0.113.7", node.server)
+        assertEquals("443", node.port)
+        assertEquals("example.com", node.sni)
+        assertTrue(node.pfs)
+
+        // 密码同时含字面 '@': 仍以最后一个 '@' 为凭据边界
+        val atInPwd = scheme + "p#ss?x@y@203.0.113.7:8443?sni=example.com"
+        val node2 = Node(atInPwd)
+        assertEquals("p#ss?x@y", node2.password)
+        assertEquals("203.0.113.7", node2.server)
+        assertEquals("8443", node2.port)
+        assertEquals("example.com", node2.sni)
+    }
+
+    @Test
+    fun `withPfs 对密码含井号与问号的 URI 只在真实 query 段操作`() {
+        val tricky = scheme + "p#ss?x@203.0.113.7:443?sni=example.com&pfs=0#Tag"
+
+        val on = Node.withPfs(tricky, true)
+        assertEquals(scheme + "p#ss?x@203.0.113.7:443?sni=example.com&pfs=1#Tag", on)
+        assertTrue(Node(on).pfs)
+        assertEquals("p#ss?x", Node(on).password)
+        assertEquals("203.0.113.7", Node(on).server)
+
+        // 关闭时移除 pfs 参数, 凭据与 fragment 原样保留
+        val off = Node.withPfs(on, false)
+        assertEquals(scheme + "p#ss?x@203.0.113.7:443?sni=example.com#Tag", off)
+        assertFalse(Node(off).pfs)
+        assertFalse(Node.hasExplicitPfsParam(off))
+    }
+
+    @Test
+    fun `uriOf 已带方括号的 IPv6 不产生双括号且非法端口回退 443`() {
+        // [ANDROID-12] 用户输入已带方括号: 先剥再补, 不得生成 [[...]] 双括号
+        assertEquals(
+            scheme + "$pw@[2001:db8::1]:443?sni=example.com",
+            Node.uriOf("[2001:db8::1]", "443", pw, "example.com")
+        )
+        // 裸 IPv6 仍正常补括号
+        assertEquals(
+            scheme + "$pw@[2001:db8::1]:8443?sni=example.com",
+            Node.uriOf("2001:db8::1", "8443", pw, "example.com")
+        )
+        // 回环: 生成结果能被解析回 host:port
+        val rt = Node.uriOf("[2001:db8::1]", "443", pw, "example.com")
+        assertEquals("2001:db8::1", Node(rt).server)
+        assertEquals("443", Node(rt).port)
+
+        // 非法端口 (非数字/0/越界/负数/空) 一律回退 443
+        val v4 = scheme + "$pw@203.0.113.7:"
+        val expected = v4 + "443?sni=example.com"
+        assertEquals(expected, Node.uriOf("203.0.113.7", "notaport", pw, "example.com"))
+        assertEquals(expected, Node.uriOf("203.0.113.7", "0", pw, "example.com"))
+        assertEquals(expected, Node.uriOf("203.0.113.7", "70000", pw, "example.com"))
+        assertEquals(expected, Node.uriOf("203.0.113.7", "-1", pw, "example.com"))
+        assertEquals(expected, Node.uriOf("203.0.113.7", "", pw, "example.com"))
+    }
+
+    @Test
+    fun `nextSelectedAfterRemoval 删除节点后选中下标联动修正`() {
+        // [ANDROID-11] 纯函数契约: 删前方递减 / 删末尾钳位 / 删空返 -1 / 删后方不变
+        // 删选中节点之前 (选中 2, 删 0, 剩 2 个): 递减为 1
+        assertEquals(1, NodeStore.nextSelectedAfterRemoval(0, 2, 2))
+        // 删选中节点之前紧邻位 (选中 2, 删 1, 剩 2 个): 递减为 1
+        assertEquals(1, NodeStore.nextSelectedAfterRemoval(1, 2, 2))
+        // 删末尾导致选中越界 (选中 2, 删 2, 剩 2 个): 钳位为最后一个
+        assertEquals(1, NodeStore.nextSelectedAfterRemoval(2, 2, 2))
+        // 删空: 返 -1 而不是 0
+        assertEquals(-1, NodeStore.nextSelectedAfterRemoval(0, 0, 0))
+        // 删选中节点之后 (选中 0, 删 2, 剩 2 个): 不变
+        assertEquals(0, NodeStore.nextSelectedAfterRemoval(2, 0, 2))
+        // 未选中 (-1) 保持不变
+        assertEquals(-1, NodeStore.nextSelectedAfterRemoval(1, -1, 2))
+        // 删选中节点本身 (选中 1, 删 1, 剩 2 个): 位置保持, 指向原后一个节点
+        assertEquals(1, NodeStore.nextSelectedAfterRemoval(1, 1, 2))
+    }
 }
 
 /**
@@ -328,6 +414,20 @@ class LogExporterRedactionTest {
         assertFalse(out.contains("203.0.113.7"))
         assertFalse(out.contains("example.com"))
         assertTrue(out.contains("mirage://203.0.*.*:***"))
+    }
+
+    @Test
+    fun `sanitize 掩码密码含字面井号且不泄露密码尾段与 fragment`() {
+        val scheme = "mirage://"
+        val uriWithHashPwd = scheme + "SuperSecret#Tail@203.0.113.7:443?sni=example.com#FragSecret"
+        val out = LogExporter.sanitize("dial $uriWithHashPwd ok")
+        assertFalse("泄露密码前半段", out.contains("SuperSecret"))
+        assertFalse("泄露密码井号后半段", out.contains("Tail"))
+        assertFalse("泄露 fragment", out.contains("FragSecret"))
+        assertFalse("泄露完整 IP", out.contains("203.0.113.7"))
+        assertFalse("泄露端口", out.contains(":443"))
+        assertFalse("泄露 SNI", out.contains("example.com"))
+        assertTrue("缺少脱敏后 URI", out.contains(scheme + "***@203.0.*.*:***"))
     }
 
     @Test

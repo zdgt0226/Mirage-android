@@ -72,23 +72,19 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(node: &NodeInfo) -> Result<Arc<Self>> {
-        crate::monitor::reset_session();
-        crate::tun::dns::clear_direct_cache();
-        // URI 显式指定 udp_mux → 覆写全局开关; 未指定 → 保留运行时值 (仅 Some 时写全局,
-        // 避免覆写 App 启动前经 MirageNative.setUdpMux 设定的值)。
+    /// 无全局副作用的引擎构建逻辑 (正式启动与探测路径共用)。
+    /// `pool_size` 由调用方给定 (探测路径会压缩容量, 见 [`Engine::new_for_probe`])。
+    /// udp_mux 仅**读**当前全局开关参与配置派生, 绝不在此写全局 (写全局的副作用在 `Engine::new`)。
+    fn build(node: &NodeInfo, pool_size: usize) -> Result<Arc<Self>> {
         let effective_udp_mux =
             resolve_effective_udp_mux(node.udp_mux, crate::proxy::udp_mux::udp_mux_enabled());
-        if let Some(v) = node.udp_mux {
-            crate::proxy::udp_mux::set_udp_mux(v, 4);
-        }
         let cfg = config::single_mirage_config(
             &node.tag,
             &node.server,
             node.server_port,
             &node.password,
             &node.sni,
-            node.pool_size,
+            pool_size,
             node.pfs,
             effective_udp_mux,
         );
@@ -99,6 +95,45 @@ impl Engine {
             fake_ip: Arc::new(fake_ip),
             default_tag: node.tag.clone(),
         }))
+    }
+
+    /// 应用激活新会话的全局副作用 (仅确认切换生效时调用, 避免旧会话并发污染新会话)。
+    pub fn apply_session_activation(node: &NodeInfo) {
+        crate::monitor::reset_session();
+        crate::tun::dns::clear_direct_cache();
+        // URI 显式指定 udp_mux → 覆写全局开关; 未指定 → 保留运行时值 (仅 Some 时写全局,
+        // 避免覆写 App 启动前经 MirageNative.setUdpMux 设定的值)。
+        if let Some(v) = node.udp_mux {
+            crate::proxy::udp_mux::set_udp_mux(v, 4);
+        }
+    }
+
+    /// 构造热切换候选引擎 (不触发全局会话副作用; 确认会话有效并准备 swap 时再调 `apply_session_activation`)。
+    pub fn build_for_swap(node: &NodeInfo) -> Result<Arc<Self>> {
+        Self::build(node, node.pool_size)
+    }
+
+    pub fn new(node: &NodeInfo) -> Result<Arc<Self>> {
+        Self::apply_session_activation(node);
+        Self::build(node, node.pool_size)
+    }
+
+    /// 构造用于测速/探活的独立 `Engine` ([CORE-04]): **无任何全局副作用**。
+    ///
+    /// 探测引擎由 `pick_best_node` / `testNode` 在运行中会话期间创建, 因此:
+    /// - **不得调用** `monitor::reset_session()` / `tun::dns::clear_direct_cache()`:
+    ///   那会清空运行中会话的连接监控与直连 DNS 缓存, 导致看门狗误判/缓存失效;
+    /// - **不得写**全局 `udp_mux::set_udp_mux(...)` 与全局 `TIME_OFFSET`;
+    /// - 探测池容量 clamp 到 1..=2: 测速只需要 1 条握手, 不浪费预热连接。
+    pub fn new_for_probe(node: &NodeInfo) -> Result<Arc<Self>> {
+        let engine = Self::build(node, node.pool_size.clamp(1, 2))?;
+        if let Some(outbound) = engine.outbounds.get(engine.default_tag()) {
+            let leaf = outbound.resolve_leaf();
+            if let crate::proxy::outbound::OutboundNode::Mirage { pool, .. } = &*leaf {
+                pool.set_probe_mode(true);
+            }
+        }
+        Ok(engine)
     }
 
     /// 用一组配置 (多节点/组) 构建引擎; default_tag 是默认出站。
@@ -357,5 +392,65 @@ mod tests {
                 .unwrap();
         let info = NodeInfo::from_node_uri(&uri);
         assert_eq!(info.udp_mux, Some(false));
+    }
+}
+
+/// [CORE-04] 探测引擎纯净性: `Engine::new_for_probe` 不得重置 monitor 会话,
+/// 也不得改写全局 udp_mux 状态。
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// 仅使用 RFC 5737 保留地址 (TEST-NET-3), 不涉及任何真实端点。
+    fn probe_node() -> NodeInfo {
+        NodeInfo {
+            tag: "probe-test".to_string(),
+            server: "203.0.113.1".to_string(),
+            server_port: 443,
+            password: "test".to_string(),
+            sni: "example.com".to_string(),
+            pool_size: 16,
+            pfs: false,
+            // 若走正式 Engine::new 路径会覆写全局开关为 false;
+            // new_for_probe 必须只读不写。
+            udp_mux: Some(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn new_for_probe_does_not_rewrite_global_udp_mux() {
+        // 全局开关置 true; 探测节点显式要求 false (正式路径会覆写全局)。
+        crate::proxy::udp_mux::set_udp_mux(true, 4);
+        let engine = Engine::new_for_probe(&probe_node()).expect("探测引擎构建应成功");
+        assert!(
+            crate::proxy::udp_mux::udp_mux_enabled(),
+            "new_for_probe 不得改写全局 udp_mux (节点请求 false, 全局应仍为 true)"
+        );
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn new_for_probe_does_not_reset_monitor_session() {
+        // mark_tunnel_active 后构造探测引擎: 若 new_for_probe 误调 reset_session,
+        // 隧道活跃时间戳会被清零 (tunnel_stall_secs 变回 None), 运行中会话被误判卡死。
+        //
+        // 注: 同进程其他测试 (如 udp 热切换测试经 Engine::new → reset_session)
+        // 可能并发清零该标记, 故采用"消失即重试": 只有连续多次尝试都被清零
+        // (即 new_for_probe 自身在重置) 才判失败, 排除并发误伤。
+        let mut survived = false;
+        for _ in 0..5 {
+            crate::monitor::mark_tunnel_active();
+            let engine = Engine::new_for_probe(&probe_node()).expect("探测引擎构建应成功");
+            if crate::monitor::tunnel_stall_secs().is_some() {
+                survived = true;
+                engine.shutdown();
+                break;
+            }
+            engine.shutdown();
+        }
+        assert!(
+            survived,
+            "new_for_probe 不得重置 monitor 会话 (连续 5 次尝试隧道活跃时间戳均被清零)"
+        );
     }
 }

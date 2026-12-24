@@ -167,14 +167,17 @@ object LogExporter {
      * 解析不出合法 host 时 **fail-closed** 返回 `mirage://<redacted>`, 绝不把原文留进日志。
      */
     private fun redactMirageUri(token: String): String {
-        // 剥离 fragment: 防 #SecretTag 泄露节点名或密码
-        val body = token.substringBefore("#")
-        // 按最后一个 @ 拆分: 密码可含字面 : 或 @, 最后一个 @ 之后必为 host:port[?query]
-        val atIdx = body.lastIndexOf("@")
-        val rest = if (atIdx >= 0) body.substring(atIdx + 1) else body.removePrefix("mirage://")
-        val qIdx = rest.indexOf("?")
-        val authority = if (qIdx >= 0) rest.substring(0, qIdx) else rest
-        val query = if (qIdx >= 0) rest.substring(qIdx + 1) else ""
+        // 先剥 scheme 并按最后一个 `@` 拆分凭据与 hostPortQueryFrag (与 Node.splitUriParts /
+        // Rust NodeUri::parse 一致): 密码允许含字面 `#` / `?` / `:` / `@`, 绝不可先截 `#`
+        // 否则会把密码前段当 host 掩码输出导致口令片段泄露。
+        val withoutScheme = token.removePrefix("mirage://")
+        val atIdx = withoutScheme.lastIndexOf("@")
+        val afterCred = if (atIdx >= 0) withoutScheme.substring(atIdx + 1) else withoutScheme
+        // 仅在 host 段剥离 fragment: 防 #SecretTag 泄露节点名或密码
+        val hostPortQuery = afterCred.substringBefore("#")
+        val qIdx = hostPortQuery.indexOf("?")
+        val authority = if (qIdx >= 0) hostPortQuery.substring(0, qIdx) else hostPortQuery
+        val query = if (qIdx >= 0) hostPortQuery.substring(qIdx + 1) else ""
 
         val maskedAuthority = maskUriAuthority(authority) ?: return REDACTED_URI_PLACEHOLDER
         val maskedQuery = if (query.isEmpty()) "" else "?" + query.split("&").joinToString("&") { pair ->

@@ -44,9 +44,12 @@ class CoreManagerDialog(
 
         adapter = CoreAdapter(
             onSelect = { core ->
+                val prevActiveId = coreManager.activeCoreId.value
                 coreManager.setActiveCore(core.id)
-                // [ANDROID-04] 新内核须重启 :core 进程后才真正生效
-                CoreController.restartCoreProcess(context)
+                // 仅当激活内核实际发生变化时重启 :core, 重复点选当前内核不断开运行中 VPN
+                if (coreManager.activeCoreId.value != prevActiveId) {
+                    CoreController.restartCoreProcess(context)
+                }
                 adapter?.setActiveId(core.id)
                 updateCurrentCoreView()
                 onCoreChanged()
@@ -57,9 +60,12 @@ class CoreManagerDialog(
                     .setTitle(R.string.core_delete_title)
                     .setMessage(context.getString(R.string.core_delete_message, core.name))
                     .setPositiveButton(R.string.delete) { _, _ ->
+                        val prevActiveId = coreManager.activeCoreId.value
                         coreManager.deleteCore(core.id)
-                        // [ANDROID-04] 删除的若是当前激活内核, 须重启 :core 装载新激活内核
-                        CoreController.restartCoreProcess(context)
+                        // 仅当删除的是当前激活内核 (导致激活 ID 变化) 时才重启 :core, 删除闲置内核不断开 VPN
+                        if (coreManager.activeCoreId.value != prevActiveId) {
+                            CoreController.restartCoreProcess(context)
+                        }
                         refreshList()
                         updateCurrentCoreView()
                         onCoreChanged()
@@ -87,9 +93,12 @@ class CoreManagerDialog(
         }
 
         b.btnResetBuiltin.setOnClickListener {
+            val prevActiveId = coreManager.activeCoreId.value
             coreManager.resetToBuiltin()
-            // [ANDROID-04] 切回内置内核后须重启 :core 重新装载 .so
-            CoreController.restartCoreProcess(context)
+            // 仅当此前不是内置内核时重启 :core, 已是内置时不断开运行中 VPN
+            if (coreManager.activeCoreId.value != prevActiveId) {
+                CoreController.restartCoreProcess(context)
+            }
             adapter?.setActiveId(CoreInfo.BUILTIN_ID)
             updateCurrentCoreView()
             onCoreChanged()
@@ -194,17 +203,9 @@ class CoreManagerDialog(
                 } else {
                     val latest = releases.first()
                     val activeCore = coreManager.getActiveCore()
-                    // [ANDROID-05] 严禁按名称绕过哈希匹配本地内核; 仅当 release 带有效 SHA-256
-                    // 且本地元数据哈希与磁盘文件存在时才考虑本地命中 (缺少摘要一律交由下载门禁拒绝)。
-                    val expectedSha = latest.expectedSha256?.trim()?.takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
-                    val existing = if (expectedSha != null) {
-                        coreManager.cores.value.firstOrNull { core ->
-                            !core.isBuiltin &&
-                                core.sha256.equals(expectedSha, ignoreCase = true) &&
-                                core.file?.exists() == true
-                        }
-                    } else {
-                        null
+                    // [ANDROID-05] 走 CoreManager 统一校验入口: 仅按 64 位 SHA-256 匹配并复算磁盘实际哈希
+                    val existing = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        coreManager.findVerifiedLocalCoreForRelease(latest)
                     }
 
                     if (existing != null) {

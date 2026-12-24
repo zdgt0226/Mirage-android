@@ -19,6 +19,20 @@ static ACTIVE_NET_HANDLE: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "android")]
 type AndroidSetSockNetworkFn = unsafe extern "C" fn(u64, i32) -> i32;
 
+/// android_setsocknetwork 失败 errno 是否表示**网络句柄已失效** ([CORE-12])。
+///
+/// 仅以下错误码说明底层网络已被系统销毁, 需要清空全局句柄自愈:
+/// `ENONET` (64: Machine is not on the network) / `EINVAL` (22: 句柄非法) /
+/// `ENODEV` (19: 设备已消失) / `ENOENT` (2: 无此条目)。
+/// 其余错误 (如 `EBADF` 坏 fd、`EPERM` 权限不足) 是调用方/权限问题,
+/// **不得**破坏全局句柄 —— 否则一个坏 fd 会毒化后续所有 socket 绑定。
+pub fn should_clear_net_handle_errno(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::ENONET | libc::EINVAL | libc::ENODEV | libc::ENOENT
+    )
+}
+
 #[cfg(target_os = "android")]
 static SET_SOCK_NETWORK_FN: OnceLock<Option<AndroidSetSockNetworkFn>> = OnceLock::new();
 
@@ -52,15 +66,20 @@ fn bind_socket_to_network(net_handle: u64, fd: i32) -> bool {
         let ret = unsafe { f(net_handle, fd) };
         if ret != 0 {
             let errno = std::io::Error::last_os_error();
+            let errno_code = errno.raw_os_error().unwrap_or(0);
             tracing::warn!(
-                "[protect] android_setsocknetwork(handle={}, fd={}) 失败: {}",
+                "[protect] android_setsocknetwork(handle={}, fd={}) 失败: {} (errno={errno_code})",
                 net_handle,
                 fd,
                 errno
             );
-            // 自愈机制：若句柄失效 (如 ENONET / 64: Machine is not on the network, 或 EINVAL / 22),
-            // 说明底层网络已被系统销毁。立即清空 ACTIVE_NET_HANDLE, 避免后续套接字持续被死句柄毒化
-            ACTIVE_NET_HANDLE.store(0, Ordering::Release);
+            // [CORE-12] 自愈仅对网络句柄失效类 errno (ENONET/EINVAL/ENODEV/ENOENT):
+            // 这些错误码说明底层网络已被系统销毁, 立即清空 ACTIVE_NET_HANDLE, 避免
+            // 后续套接字持续被死句柄毒化; EBADF/EPERM 等非网络销毁错误仅打 warn 日志,
+            // 不破坏全局句柄。
+            if should_clear_net_handle_errno(errno_code) {
+                ACTIVE_NET_HANDLE.store(0, Ordering::Release);
+            }
             return false;
         }
         true
@@ -112,5 +131,19 @@ mod tests {
         assert_eq!(get_active_network_handle(), 1234567890);
         set_active_network_handle(0);
         assert_eq!(get_active_network_handle(), 0);
+    }
+
+    /// [CORE-12] 网络句柄失效 errno 分类: 仅 ENONET/EINVAL/ENODEV/ENOENT 触发清空
+    /// 全局句柄; EBADF/EPERM 等非网络销毁错误不得破坏全局句柄。
+    #[test]
+    fn test_should_clear_net_handle_errno() {
+        // 网络句柄失效类 → 必须清空自愈
+        assert!(should_clear_net_handle_errno(libc::ENONET));
+        assert!(should_clear_net_handle_errno(libc::EINVAL));
+        assert!(should_clear_net_handle_errno(libc::ENODEV));
+        assert!(should_clear_net_handle_errno(libc::ENOENT));
+        // 非网络销毁类 → 不得清空全局句柄
+        assert!(!should_clear_net_handle_errno(libc::EBADF));
+        assert!(!should_clear_net_handle_errno(libc::EPERM));
     }
 }

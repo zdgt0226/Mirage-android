@@ -41,7 +41,7 @@ pub mod udp;
 
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,7 @@ use smoltcp::socket::tcp as stcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Address};
 use tokio::sync::Notify;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::engine::{Engine, TUN_ADDR_V4, TUN_DNS_V4, TUN_PEER_V4};
 use crate::tun::buffer_pool::PooledBuf;
@@ -80,6 +80,10 @@ const MAX_CONCURRENT_DNS: usize = 64;
 /// 泵本地 tx 积压上限: 内核写缓冲持续满 (EAGAIN 背压) 时最多暂存的包数。
 /// 超限才防御性丢最老包, 避免极端背压下 OOM; IP 层尽力而为, 丢包由上层重传兜底。
 const MAX_PENDING_TX: usize = 2048;
+/// [NEW-05] TCP socket 总数硬上限: 每个 catcher 持有 2×256KB (512KB) 缓冲,
+/// 本地应用 SYN 洪水 (或连接泄漏风暴) 可能耗尽 :core 进程内存触发 OOM。
+/// 达到上限后 prescan 直接拒绝分配新 socket, 由上层重传/超时兜底。
+const MAX_TCP_SOCKETS: usize = 1024;
 
 pub struct TunConfig {
     pub mtu: usize,
@@ -141,6 +145,20 @@ fn is_closing(state: stcp::State) -> bool {
         state,
         stcp::State::FinWait1 | stcp::State::FinWait2 | stcp::State::Closing | stcp::State::LastAck
     )
+}
+
+/// [TUN-18] 4 元组占用判定 (纯函数, 便于单测):
+/// 仅活跃 socket 视为「已存在」; `Closed` / `TimeWait` 残骸不阻塞同 4 元组
+/// 快速重连 —— 客户端常在 2s 宽限期 (DEAD_SOCKET_GRACE) 内以同 4 元组重连,
+/// 不得被静默丢弃 (smoltcp 对撞 TimeWait 残骸的 SYN 完全不响应)。
+fn is_tuple_occupied(state: stcp::State) -> bool {
+    !matches!(state, stcp::State::Closed | stcp::State::TimeWait)
+}
+
+/// [NEW-05] prescan 容量准入判定 (纯函数, 便于单测):
+/// socket 总数达到硬上限即拒绝分配新 catcher, 防 SYN 洪水耗尽 :core 内存 (OOM)。
+fn prescan_socket_capacity_allows(socket_count: usize) -> bool {
+    socket_count < MAX_TCP_SOCKETS
 }
 
 /// sweeper 的回收裁决。纯函数, 便于单测。
@@ -419,6 +437,18 @@ impl TunStack {
 
         info!("TUN 引擎已启动 (mtu={}, fd={})", mtu, fd);
         Ok(stack)
+    }
+
+    /// 立即移除并清理指定 smoltcp socket 及其全部管理表条目 (例如并发限流拒绝时, 防 socket 泄漏)。
+    pub(crate) fn abort_and_remove_handle(&self, handle: SocketHandle) {
+        let mut g = lock_inner(&self.inner);
+        g.sockets.remove(handle);
+        g.created_at.remove(&handle);
+        g.closing.remove(&handle);
+        g.dead_at.remove(&handle);
+        g.handle_gen.remove(&handle);
+        drop(g);
+        self.wake.notify_one();
     }
 
     /// 停止引擎 (关闭 fd, 终止出站后台协程, 泵退出)。幂等。
@@ -848,22 +878,64 @@ impl TunStack {
 
         let mut g = lock_inner(&self.inner);
 
-        // 4 元组已有 socket (重传/已建连接) → 跳过
-        let exists = g.sockets.iter().any(|(_, s)| match s {
-            smoltcp::socket::Socket::Tcp(t) => {
-                if let (Some(local), Some(remote)) = (t.local_endpoint(), t.remote_endpoint()) {
-                    local.addr == dst
-                        && local.port == dst_port
-                        && remote.addr == src
-                        && remote.port == src_port
-                } else {
-                    false
+        // [NEW-05] socket 总数硬上限: 防本地应用 SYN 洪水按 512KB/socket 分配
+        // 缓冲耗尽 :core 进程内存 (OOM)。超限限频记日志并直接拒绝分配。
+        if !prescan_socket_capacity_allows(g.sockets.iter().count()) {
+            // 限频日志: 每秒至多一条, 防 SYN 洪水下刷爆环形日志。
+            static LAST_OVERLOAD_LOG_S: AtomicU64 = AtomicU64::new(0);
+            let now_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let last = LAST_OVERLOAD_LOG_S.load(Ordering::Relaxed);
+            if now_s.saturating_sub(last) >= 1
+                && LAST_OVERLOAD_LOG_S
+                    .compare_exchange(last, now_s, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                warn!(
+                    "[TUN] TCP socket 总数已达硬上限 {}, 拒绝新建连接 (SYN 洪水防 OOM)",
+                    MAX_TCP_SOCKETS
+                );
+            }
+            return;
+        }
+
+        // 4 元组已有活跃 socket (SYN 重传/已建连接) → 跳过。
+        // [TUN-18] Closed / TimeWait 残骸不视为占用: 立即摘除 (含全部管理条目)
+        // 并允许同 4 元组新建 catcher, 消除 2s 宽限期内快速重连被静默丢弃的问题。
+        // 注: 收到 RST 的 socket tuple=None (local_endpoint() 为 None), 天然不
+        // 命中此分支, 由 sweeper 回收; 真正阻塞重连的是 tuple 仍在的残骸。
+        let mut stale: Option<SocketHandle> = None;
+        for (h, s) in g.sockets.iter() {
+            let smoltcp::socket::Socket::Tcp(t) = s else {
+                continue;
+            };
+            if let (Some(local), Some(remote)) = (t.local_endpoint(), t.remote_endpoint()) {
+                if local.addr == dst
+                    && local.port == dst_port
+                    && remote.addr == src
+                    && remote.port == src_port
+                {
+                    if is_tuple_occupied(t.state()) {
+                        // 活跃连接: SYN 重传或已建连接 → 跳过
+                        return;
+                    }
+                    stale = Some(h);
+                    break;
                 }
             }
-            _ => false,
-        });
-        if exists {
-            return;
+        }
+        if let Some(h) = stale {
+            debug!(
+                "[TUN] 摘除 {}:{} 死态残骸 socket, 允许同 4 元组快速重连",
+                dst, dst_port
+            );
+            g.created_at.remove(&h);
+            g.closing.remove(&h);
+            g.dead_at.remove(&h);
+            g.handle_gen.remove(&h);
+            g.sockets.remove(h);
         }
 
         let is_dns = dst_port == 53;
@@ -1255,5 +1327,42 @@ mod tests {
             "EINTR 必须重试一次"
         );
         assert!(raw_rx.try_recv().is_err(), "重试成功后不得入队 raw_tx");
+    }
+
+    /// [TUN-18] 回归防线: 4 元组占用判定必须排除 Closed/TimeWait 残骸。
+    /// 客户端 2s 宽限期 (DEAD_SOCKET_GRACE) 内同 4 元组快速重连不得被静默丢弃。
+    #[test]
+    fn test_tuple_occupation_excludes_dead_sockets() {
+        // 活跃/握手进行中/半关闭状态都占用 4 元组 (SYN 重传不得重复建 socket)。
+        for state in [
+            stcp::State::Listen,
+            stcp::State::SynSent,
+            stcp::State::SynReceived,
+            stcp::State::Established,
+            stcp::State::FinWait1,
+            stcp::State::FinWait2,
+            stcp::State::CloseWait,
+            stcp::State::Closing,
+            stcp::State::LastAck,
+        ] {
+            assert!(is_tuple_occupied(state), "{state:?} 应占用 4 元组");
+        }
+        // Closed / TimeWait 残骸不占用: 允许同 4 元组立即新建 catcher。
+        assert!(!is_tuple_occupied(stcp::State::Closed));
+        assert!(!is_tuple_occupied(stcp::State::TimeWait));
+    }
+
+    /// [NEW-05] 回归防线: socket 总数硬上限。达到上限时 prescan 必须拒绝
+    /// 分配新 catcher (每 socket 512KB 缓冲), 防本地应用 SYN 洪水耗尽
+    /// :core 内存触发 OOM。
+    #[test]
+    fn test_prescan_socket_capacity_hard_cap() {
+        assert_eq!(MAX_TCP_SOCKETS, 1024);
+        assert!(prescan_socket_capacity_allows(MAX_TCP_SOCKETS - 1));
+        assert!(
+            !prescan_socket_capacity_allows(MAX_TCP_SOCKETS),
+            "达到硬上限必须拒绝新建"
+        );
+        assert!(!prescan_socket_capacity_allows(MAX_TCP_SOCKETS + 1));
     }
 }

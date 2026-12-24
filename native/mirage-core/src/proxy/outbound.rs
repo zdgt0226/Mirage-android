@@ -230,9 +230,14 @@ impl OutboundNode {
 
                 let mut curr_guard = current.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(curr) = curr_guard.as_ref() {
-                    if let Some(curr_lat) = curr.latency_ms(test_type) {
-                        if curr_lat <= best.1 + *tolerance_ms {
-                            return curr.resolve_leaf();
+                    // [OUTBOUND-01] 保留当前节点前必须复核健康: 已宕机节点凭历史
+                    // 缓存的低延迟会被永久钉住不切换 (candidates 已把不健康节点
+                    // 排除在 best 之外, 但 curr 可能恰好是不健康的那个)。
+                    if curr.is_healthy() {
+                        if let Some(curr_lat) = curr.latency_ms(test_type) {
+                            if curr_lat <= best.1 + *tolerance_ms {
+                                return curr.resolve_leaf();
+                            }
                         }
                     }
                 }
@@ -718,5 +723,116 @@ impl OutboundManager {
 impl Drop for OutboundManager {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod urltest_tests {
+    use super::*;
+    use crate::proxy::pool::BrutalState;
+
+    /// 建一个 Mirage 出站节点 (指向保留地址, 不实际拨号)。
+    fn mirage_node(tag: &str, server: &str) -> Arc<OutboundNode> {
+        let cfg = Arc::new(PoolConfig {
+            server_host: server.to_string(),
+            server_port: 8443,
+            password: "test".to_string(),
+            camouflage_host: "example.com".to_string(),
+            pool_size: 2,
+            underlying: None,
+            pfs: false,
+        });
+        let bs = Arc::new(BrutalState {
+            configured_rate: None,
+            current_rate: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            base_rtt: None,
+            active_fds: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        });
+        let pool = Arc::new(WarmPool::new(cfg, bs));
+        Arc::new(OutboundNode::Mirage {
+            tag: tag.to_string(),
+            pool,
+            server_host: server.to_string(),
+            server_port: 8443,
+            server_ip: Arc::new(RwLock::new(None)),
+            rtt_ms: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            snd_cwnd: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            total_retrans: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            total_segs_out: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        })
+    }
+
+    /// 直接注入节点的 RTT 与连续失败计数, 不依赖后台 builder (本测试全程同步,
+    /// current-thread 测试运行时内 spawn 的任务不会运行, 无竞争)。
+    fn set_mirage_state(node: &OutboundNode, rtt_ms: u64, failures: u32) {
+        match node {
+            OutboundNode::Mirage {
+                pool, rtt_ms: r, ..
+            } => {
+                r.store(rtt_ms, std::sync::atomic::Ordering::Relaxed);
+                let mut stats = pool.stats.write().unwrap_or_else(|e| e.into_inner());
+                stats.consecutive_failures = failures;
+            }
+            _ => unreachable!("仅用于 Mirage 节点"),
+        }
+    }
+
+    /// 回归 [OUTBOUND-01]: 当前节点不健康时, 即使其历史延迟更低, 也必须切换到
+    /// 健康的 best 节点 —— 防止已宕机节点凭历史缓存低延迟被永久钉住不切换。
+    #[tokio::test]
+    async fn urltest_switches_away_from_unhealthy_current_even_with_lower_latency() {
+        // a: 当前节点, 连续 3 次失败 (不健康), 但历史 RTT 只有 10ms;
+        // b: 健康候选, RTT 100ms。tolerance=50 → 若无健康检查, 10 <= 100+50 会钉住 a。
+        let a = mirage_node("a", "203.0.113.1");
+        let b = mirage_node("b", "203.0.113.2");
+        set_mirage_state(&a, 10, 3);
+        set_mirage_state(&b, 100, 0);
+        assert!(!a.is_healthy(), "前置: a 应不健康");
+        assert!(b.is_healthy(), "前置: b 应健康");
+
+        let ut = Arc::new(OutboundNode::Urltest {
+            tag: "ut".to_string(),
+            children: vec![Arc::clone(&a), Arc::clone(&b)],
+            tolerance_ms: 50,
+            test_type: "rtt".to_string(),
+            current: Arc::new(RwLock::new(Some(Arc::clone(&a)))),
+        });
+
+        let leaf = ut.resolve_leaf();
+        assert_eq!(
+            leaf.tag(),
+            "b",
+            "当前节点不健康时必须切换到健康 best 节点 (即使其历史延迟更低)"
+        );
+        // current 指针应已更新为 b。
+        let OutboundNode::Urltest { current, .. } = &*ut else {
+            unreachable!()
+        };
+        let guard = current.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            guard.as_ref().map(|c| c.tag()),
+            Some("b"),
+            "current 应更新为健康节点 b"
+        );
+    }
+
+    /// 对照: 当前节点健康且延迟在 tolerance 内时应保持不动 (不误伤正常粘滞)。
+    #[tokio::test]
+    async fn urltest_keeps_healthy_current_within_tolerance() {
+        let a = mirage_node("a", "203.0.113.1");
+        let b = mirage_node("b", "203.0.113.2");
+        set_mirage_state(&a, 10, 0);
+        set_mirage_state(&b, 100, 0);
+
+        let ut = Arc::new(OutboundNode::Urltest {
+            tag: "ut".to_string(),
+            children: vec![Arc::clone(&a), Arc::clone(&b)],
+            tolerance_ms: 50,
+            test_type: "rtt".to_string(),
+            current: Arc::new(RwLock::new(Some(Arc::clone(&a)))),
+        });
+
+        let leaf = ut.resolve_leaf();
+        assert_eq!(leaf.tag(), "a", "健康且延迟在 tolerance 内应保持不变");
     }
 }

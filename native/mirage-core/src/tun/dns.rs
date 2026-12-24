@@ -538,7 +538,10 @@ async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
                         // 不匹配即视为同 txid 错名投毒包, 直接丢弃。
                         if !response_matches_question(&buf[..v], domain, 1) {
                             tracing::warn!(
-                                "[TUN-DNS] 上游应答 Question 名/类型与查询不符 (疑似同 txid 投毒), 丢弃: {} from {}",
+                                "[TUN-DNS] 上游应答 Question 名/类型与查询不符 (疑似同 txid 投毒), 已丢弃"
+                            );
+                            tracing::debug!(
+                                "[TUN-DNS] Question 不符详情: domain={}, from={}",
                                 domain,
                                 from
                             );
@@ -555,7 +558,10 @@ async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
                                 match classify_upstream_answer(ip_addr) {
                                     AnswerVerdict::Bogon => {
                                         tracing::warn!(
-                                            "[TUN-DNS] 上游解析出私有/保留/Bogon IP ({}) for {}, 疑似污染劫持, 丢弃该应答",
+                                            "[TUN-DNS] 上游解析出私有/保留/Bogon IP (疑似污染劫持), 已丢弃该应答"
+                                        );
+                                        tracing::debug!(
+                                            "[TUN-DNS] Bogon 详情: ip={}, domain={}",
                                             direct_v4,
                                             domain
                                         );
@@ -908,12 +914,13 @@ async fn write_framed_dns_response(stream: &mut TunTcpStream, resp: Vec<u8>) -> 
 
 /// TCP DNS relay: 读 [2B len][query] → 回 [2B len][response] → 关闭。
 pub async fn relay_tcp_dns(stack: Arc<TunStack>, handle: SocketHandle) {
-    // [TUN-05] 并发门控: 超限时直接关闭返回, 防本地空闲 TCP:53 连接洪水耗尽内存
+    // [TUN-05] 并发门控: 超限时立即销毁 catcher socket 并移除管理表条目, 防泄漏顶满 MAX_TCP_SOCKETS
     let _permit = match TCP_DNS_SEM.try_acquire() {
         Ok(p) => p,
         Err(_) => {
+            stack.abort_and_remove_handle(handle);
             debug!(
-                "[TUN-DNS/TCP] 并发 relay 连接达到上限 ({}), 关闭本连接",
+                "[TUN-DNS/TCP] 并发 relay 连接达到上限 ({}), 销毁 socket 并关闭本连接",
                 TCP_DNS_MAX_CONCURRENT
             );
             return;

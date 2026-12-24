@@ -346,6 +346,11 @@ pub fn classify_connection(
                         profile.assigned_idle_secs,
                         profile.churn_penalties
                     );
+                    // [TUN-06] 单次消费: 立即清除本次 IdleTimeout 关闭标记, 确保每次超时关闭
+                    // 后的快速重连只触发 1 次 1.5x 惩罚。若不消费, 同一次关闭后 4s 窗口内多次
+                    // 调用 classify_connection 会连续叠乘 (30→45→67→101→120s) 直接顶满上限。
+                    // 下一次真实的 IdleTimeout 关闭会由 record_conn_metrics 重新登记标记。
+                    profile.last_closed_secs = 0;
                 }
                 return Some((profile.category, profile.assigned_idle_secs));
             }
@@ -752,6 +757,54 @@ mod tests {
         let (_, timeout_after_churn) = classify_connection(None, 443, Some(domain), None);
         // 初始 GeneralApi 为 30s，触发 1.5x 惩罚后应为 45s
         assert_eq!(timeout_after_churn.as_secs(), 45);
+    }
+
+    /// [TUN-06] 回归防线: churn 惩罚必须单次消费。
+    /// 同一次 IdleTimeout 关闭后, 4s 窗口内连续 4 次 classify_connection 只触发
+    /// 1 次 1.5x 惩罚 (30→45, churn_penalties==1), 绝不连续叠乘到 120s 上限;
+    /// 惩罚事件消费后, 下一次真实 IdleTimeout 关闭才能再次触发惩罚。
+    #[test]
+    fn test_churn_penalty_is_consumed_single_shot() {
+        let domain = "test-churn-single-shot.api.io";
+        let _ = classify_connection(None, 443, Some(domain), None);
+
+        // 连接被 IdleTimeout 掐断 (is_reused=true 避开僵尸衰减干扰, 仅保留重连反弹标记)
+        record_conn_metrics(
+            Some(domain),
+            4096,
+            6144,
+            2000,
+            CloseReason::IdleTimeout,
+            true,
+        );
+
+        // 1s 内连续 4 次调用: 仅第 1 次触发惩罚 (30→45), 其余 3 次稳定在 45s。
+        for i in 0..4 {
+            let (_, timeout) = classify_connection(None, 443, Some(domain), None);
+            assert_eq!(
+                timeout.as_secs(),
+                45,
+                "第 {} 次调用应稳定在 45s (惩罚事件已单次消费, 不得叠乘)",
+                i + 1
+            );
+        }
+        let profile = with_profiles_read(|map| map.get(domain).cloned()).unwrap();
+        assert_eq!(profile.churn_penalties, 1, "churn 惩罚只应计数 1 次");
+        assert_eq!(profile.assigned_idle_secs, 45);
+
+        // 下一次真实 IdleTimeout 关闭重新登记后, 惩罚可再次触发: 45*15/10=67s。
+        record_conn_metrics(
+            Some(domain),
+            4096,
+            6144,
+            2000,
+            CloseReason::IdleTimeout,
+            true,
+        );
+        let (_, timeout_next_close) = classify_connection(None, 443, Some(domain), None);
+        assert_eq!(timeout_next_close.as_secs(), 67);
+        let profile2 = with_profiles_read(|map| map.get(domain).cloned()).unwrap();
+        assert_eq!(profile2.churn_penalties, 2);
     }
 
     #[test]

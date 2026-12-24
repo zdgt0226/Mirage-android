@@ -636,16 +636,22 @@ struct ClientHandshake {
 }
 
 /// 处理接收到的 TIME_SYNC 帧数据, 返回是否启用 cipher agility (bool)。
-/// 抽成独立函数便于单元测试 (不依赖网络 IO)。
-pub(crate) fn process_time_sync_frame(data: &[u8]) -> anyhow::Result<bool> {
+/// 允许调用方控制是否写入全局 `TIME_OFFSET`: 临时探针引擎 (`Engine::new_for_probe`)
+/// 传 `false`, 避免测速节点的时间帧覆盖当前活跃主连接池的时间偏移。
+pub(crate) fn process_time_sync_frame_opt(
+    data: &[u8],
+    update_time_offset: bool,
+) -> anyhow::Result<bool> {
     if data.len() == 10
         && data[0] == 0x01
         && (data[1] == crate::crypto::cipher::PROTO_VER_LEGACY
             || data[1] == crate::crypto::cipher::PROTO_VER_AGILITY)
     {
         let server_agility = data[1] == crate::crypto::cipher::PROTO_VER_AGILITY;
-        let server_time = u64::from_be_bytes(data[2..10].try_into().unwrap());
-        crate::time_sync::set_offset_from_server_time(server_time);
+        if update_time_offset {
+            let server_time = u64::from_be_bytes(data[2..10].try_into().unwrap());
+            crate::time_sync::set_offset_from_server_time(server_time);
+        }
         Ok(server_agility)
     } else {
         tracing::warn!(
@@ -669,11 +675,19 @@ pub struct ServerHandshake {
     pub cipher_suite: u16,
 }
 
+/// 握手记录数 / 总字节数上限 ([POOL-01]): 防恶意/故障对端周期发送空记录或超大记录
+/// 把 builder 补池永久挂死 —— 只要对端持续喂数据, 单轮超时永远不会触发。
+const MAX_HANDSHAKE_RECORDS: usize = 32;
+const MAX_HANDSHAKE_BYTES: usize = 256 * 1024;
+
 /// 读服务端 flight (ServerHello + CCS + 加密段), 返回捕获的 **ServerHello.random** 与 **cipher_suite**。
 ///
 /// PFS 下 server_random = 服务端临时 X25519 公钥 (见 crypto::pfs); 非 PFS 下参与会话密钥派生。
 /// 仍要求集齐 0x16+0x14+0x17 三型才成功 (见 handshake-template-completeness)。若 server_random
 /// 全 0 则必须 fail-closed 报错断开。
+///
+/// [POOL-01] 三重防挂死上限: 总 deadline (pre+post+4s) + 记录数上限 + 总字节数上限,
+/// 任一触顶立即报错, 不让故障对端用小量周期数据吊死握手。
 pub async fn read_server_handshake<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut R,
 ) -> Result<ServerHandshake> {
@@ -683,6 +697,12 @@ pub async fn read_server_handshake<R: tokio::io::AsyncRead + Unpin>(
     // 抖动: pre-CCS 10~14s, post-CCS 1.2~1.8s —— 仍足够宽容真实慢链路, 但不再恒定.
     let pre_ccs_timeout = Duration::from_millis(10_000 + fastrand::u64(0..=4_000));
     let post_ccs_timeout = Duration::from_millis(1_200 + fastrand::u64(0..=600));
+    // [POOL-01] 总 deadline: 即使对端每轮都少量喂数据 (单轮超时永不触发),
+    // 整个握手也必须在 pre+post+4s 内结束 (抖动范围仍覆盖合法慢链路)。
+    let total_deadline =
+        Instant::now() + pre_ccs_timeout + post_ccs_timeout + Duration::from_secs(4);
+    let mut records = 0usize;
+    let mut total_bytes = 0usize;
 
     let mut saw_sh = false;
     let mut saw_ccs = false;
@@ -692,17 +712,45 @@ pub async fn read_server_handshake<R: tokio::io::AsyncRead + Unpin>(
     let mut cipher_suite = 0x1301u16;
 
     loop {
+        // [POOL-01] 总 deadline 检查: 剩余为零立即失败, 不再开新一轮读取。
+        let remaining = total_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow::anyhow!(
+                "握手总超时 (sh={}, ccs={}, enc={})",
+                saw_sh,
+                saw_ccs,
+                saw_enc
+            ));
+        }
+        // [POOL-01] 记录数上限: 空记录洪水 (持续喂 5 字节空 record) 在此快速失败。
+        if records >= MAX_HANDSHAKE_RECORDS {
+            return Err(anyhow::anyhow!(
+                "握手记录数超出上限 ({MAX_HANDSHAKE_RECORDS}), 疑似空记录洪水 (sh={}, ccs={}, enc={})",
+                saw_sh,
+                saw_ccs,
+                saw_enc
+            ));
+        }
+        // 单轮超时取阶段超时与总 deadline 剩余值的较小者, 保证单轮不超总预算。
         let t = if saw_ccs {
             post_ccs_timeout
         } else {
             pre_ccs_timeout
-        };
+        }
+        .min(remaining);
         let mut header = [0u8; 5];
         match timeout(t, stream.read_exact(&mut header)).await {
             Ok(Ok(_)) => {
+                records += 1;
                 let ct = header[0];
                 let length = u16::from_be_bytes([header[3], header[4]]) as usize;
-
+                // [POOL-01] 总字节数上限: 在分配 body 之前检查, 超大/累计超额记录直接拒绝。
+                if total_bytes.saturating_add(5).saturating_add(length) > MAX_HANDSHAKE_BYTES {
+                    return Err(anyhow::anyhow!(
+                        "握手字节数超出上限 ({MAX_HANDSHAKE_BYTES} 字节), 记录 #{records}"
+                    ));
+                }
+                total_bytes += 5 + length;
                 let mut body = vec![0u8; length];
                 match timeout(t, stream.read_exact(&mut body)).await {
                     Ok(Ok(_)) => {
@@ -830,6 +878,14 @@ pub struct WarmPool {
     /// On-Demand 并发拨号限流信号量: 防止瞬时突发 (如 20 张图片) 同时发起 20 条 TLS
     /// 握手 (thundering herd)。上限取 clamp(pool_size, 4, 16), 兼顾图片秒开与平滑。
     on_demand_sem: Arc<tokio::sync::Semaphore>,
+    /// 探针模式标志: 为 true 时 (临时测速节点) 不更新全局 `TIME_OFFSET`,
+    /// 避免测速链路污染当前活跃隧道的时钟同步状态。
+    is_probe: Arc<AtomicBool>,
+    /// 池创建时间基准 (用于 on-demand 认证失败突发去抖)。
+    created_at: Instant,
+    /// 上一次由 on-demand 计入 `auth_tracker` 的相对毫秒数 (+1 偏移, 0 表示从未计入):
+    /// 2s 窗口内最多计 1 次, 避免冷池突发并行拨号在单次 5G 瞬态丢包中瞬间凑满 5/5 触发 5 分钟熔断。
+    on_demand_last_auth_fail_ms: Arc<AtomicU64>,
 }
 
 /// 隧道 socket 重传硬上限 (毫秒): 发送队列非空时 Linux 内核会停止发送 Keepalive 探测,
@@ -886,7 +942,9 @@ fn apply_tunnel_tcp_timeouts(raw_fd: libc::c_int) {
 
 impl WarmPool {
     pub fn new(cfg: Arc<PoolConfig>, brutal_state: Arc<BrutalState>) -> Self {
-        let initial_size = cfg.pool_size.max(1);
+        // [CORE-05] 入口 clamp 到 1..=64: 防异常配置/恶意 URI 透传超大 pool_size
+        // 触发超大 VecDeque::with_capacity panic 或 OOM abort (与 node_uri 层 MAX_URI_POOL_SIZE 同值)。
+        let initial_size = cfg.pool_size.clamp(1, 64);
         let queue = Arc::new(Mutex::new(VecDeque::with_capacity(initial_size)));
         let notify = Arc::new(Notify::new());
         let demand_notify = Arc::new(Notify::new());
@@ -898,6 +956,9 @@ impl WarmPool {
         let max_size = Arc::new(AtomicUsize::new(initial_size));
         let shutdown = Arc::new(AtomicBool::new(false));
         let purge_gen = Arc::new(AtomicU64::new(0));
+        let is_probe = Arc::new(AtomicBool::new(false));
+        let created_at = Instant::now();
+        let on_demand_last_auth_fail_ms = Arc::new(AtomicU64::new(0));
 
         // 并发拨号上限: 至少 16 (图片秒开), 至多 32 (防 thundering herd)。
         // 平滑靠回流 + notify (见 refill_or_take), 而非压低并发 —— 太低的并发
@@ -918,6 +979,9 @@ impl WarmPool {
             shutdown: shutdown.clone(),
             purge_gen: purge_gen.clone(),
             on_demand_sem: Arc::new(tokio::sync::Semaphore::new(on_demand_limit)),
+            is_probe: is_probe.clone(),
+            created_at,
+            on_demand_last_auth_fail_ms,
         };
 
         let in_flight = Arc::new(AtomicUsize::new(0));
@@ -1028,6 +1092,7 @@ impl WarmPool {
         let builder_shutdown_builder = builder_shutdown_notify.clone();
         let task_done_builder = task_done_notify.clone();
         let purge_gen_builder = Arc::clone(&purge_gen);
+        let is_probe_builder = Arc::clone(&is_probe);
 
         tokio::spawn(async move {
             info!("WarmPool (Elastic) initialized. Capacity: {}", initial_size);
@@ -1174,6 +1239,7 @@ impl WarmPool {
                     let shutdown_task = shutdown_builder.clone();
                     let task_done_task = task_done_builder.clone();
                     let purge_gen_task = purge_gen_builder.clone();
+                    let is_probe_task = is_probe_builder.clone();
 
                     in_flight_clone.fetch_add(1, Ordering::Relaxed);
 
@@ -1187,7 +1253,14 @@ impl WarmPool {
                         // 建连时刻的代次快照 ([POOL-03]): 跨越 purge_idle 代次
                         // (含 try_lock 失败未清理) 的旧代次隧道在派发时被立即丢弃。
                         let build_gen = purge_gen_task.load(Ordering::SeqCst);
-                        match Self::connect_upstream(&cfg_task, &brutal_state_builder).await {
+                        let update_time_offset = !is_probe_task.load(Ordering::Acquire);
+                        match Self::connect_upstream(
+                            &cfg_task,
+                            &brutal_state_builder,
+                            update_time_offset,
+                        )
+                        .await
+                        {
                             Ok(tunnel) => {
                                 let elapsed = start.elapsed().as_millis() as u64;
                                 let unpaused = stats_task
@@ -1200,12 +1273,21 @@ impl WarmPool {
                                     );
                                 }
 
-                                if shutdown_task.load(Ordering::Relaxed) {
+                                let mut q = q_task.lock().await;
+                                if shutdown_task.load(Ordering::SeqCst)
+                                    || build_gen < purge_gen_task.load(Ordering::SeqCst)
+                                {
+                                    drop(q);
+                                    tokio::spawn(async move {
+                                        let mut t = tunnel;
+                                        let _ = t.writer.send_close_notify().await;
+                                    });
                                     in_flight_task.fetch_sub(1, Ordering::SeqCst);
                                     task_done_task.notify_waiters();
                                     return;
                                 }
-                                q_task.lock().await.push_back((build_gen, tunnel));
+                                q.push_back((build_gen, tunnel));
+                                drop(q);
                                 n_task.notify_one();
                                 in_flight_task.fetch_sub(1, Ordering::SeqCst);
                                 task_done_task.notify_waiters();
@@ -1256,6 +1338,9 @@ impl WarmPool {
         // 清理该池对应的 MuxSet 注册表项 ([NEW-01]): 防止已 shutdown 的池
         // 继续经 UDP-Mux 注册表被复用。
         crate::proxy::udp_mux::unregister_pool(self);
+        // 同步递增清理代次: 即使下方 try_lock 竞争失败, 任何滞后入队/弹出的旧隧道
+        // 也会被立即作废丢弃。
+        self.purge_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut q) = self.queue.try_lock() {
             let n = q.len();
             q.clear();
@@ -1264,6 +1349,11 @@ impl WarmPool {
         self.notify.notify_waiters();
         // 快速停机: 唤醒 builder 的退避/阶梯/试探等待 (无需等退避期满)
         self.builder_shutdown_notify.notify_waiters();
+    }
+
+    /// 标记/取消探针模式: 探针连接池不会将收到的 `TIME_SYNC` 写入全局 `TIME_OFFSET`。
+    pub fn set_probe_mode(&self, probe: bool) {
+        self.is_probe.store(probe, Ordering::Release);
     }
 
     /// 移动端网络切换或亮屏唤醒时，立即清空空闲队列中的所有旧连接，
@@ -1306,7 +1396,11 @@ impl WarmPool {
     }
 
     /// 核心握手逻辑：建立 TCP 并包装 AEAD Crypto 层
-    async fn connect_upstream(cfg: &PoolConfig, brutal_state: &BrutalState) -> Result<Tunnel> {
+    async fn connect_upstream(
+        cfg: &PoolConfig,
+        brutal_state: &BrutalState,
+        update_time_offset: bool,
+    ) -> Result<Tunnel> {
         // 建连 + 伪装握手 + 派生密钥: 默认物理 TCP; 配了 underlying 则经该出站拨号 (Mirage-over-X)。
         let (mut crypto_reader, mut crypto_writer) = match &cfg.underlying {
             Some(u) => Self::handshake_over_underlying(cfg, u).await?,
@@ -1325,7 +1419,7 @@ impl WarmPool {
         )
         .await
         {
-            Ok(Ok(data)) => process_time_sync_frame(&data)?,
+            Ok(Ok(data)) => process_time_sync_frame_opt(&data, update_time_offset)?,
             Ok(Err(e)) => {
                 // 解密失败 = 服务端很可能拒了本次认证、把连接转发到了伪装站, 我们却在用
                 // 密码派生的会话密钥去解伪装站的 TLS 流量 → 解不开。这是"认证没过"的信号。
@@ -1596,8 +1690,14 @@ impl WarmPool {
     /// \> 50ms 计一次 wait_event. Manager task 用此比率决定下周期 target 调整.
     /// 从空闲队列中弹出一个未过期且健康的隧道 (0 延迟)。
     async fn pop_valid_tunnel(&self) -> Option<Tunnel> {
-        let cur_gen = self.purge_gen.load(Ordering::SeqCst);
         let mut q = self.queue.lock().await;
+        if self.is_shutdown() {
+            q.clear();
+            return None;
+        }
+        // 在持有队列锁后读取最新 purge_gen, 避免「读旧 gen → 并发 purge_idle 递增 gen →
+        // 拿到队列锁后仍放行旧代次隧道」的窗口竞态。
+        let cur_gen = self.purge_gen.load(Ordering::SeqCst);
         // LIFO (pop_back): 优先派发最新鲜 (最近入队) 的隧道。队列最老一条已接近
         // max_age (20–30s) 过期边缘, 易被蜂窝 CGNAT 静默掉表; 新隧道预期可用寿命
         // 更长、派发给活跃业务的价值更高, 老隧道留给 sweeper 按 max_age 回收。
@@ -1643,7 +1743,14 @@ impl WarmPool {
             if self.is_shutdown() {
                 return Err(anyhow::anyhow!("pool is shutdown"));
             }
+            // 先注册并 enable waiter, 再复核 shutdown 与队列: 彻底消除
+            // 「检查空队列后、首次 poll notified 前发生 shutdown()/notify_waiters()」的丢失唤醒。
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_shutdown() {
+                return Err(anyhow::anyhow!("pool is shutdown"));
+            }
             if let Some(tunnel) = self.pop_valid_tunnel().await {
                 return Ok(tunnel);
             }
@@ -1677,6 +1784,12 @@ impl WarmPool {
         // 池空: 立即通知 builder 需求 (唤醒其退避等待), 尽快开始补货
         self.demand_notify.notify_one();
 
+        // [POOL-02] 冷池认证失败熔断: auth_pause 生效期间不得绕过熔断发起 on-demand
+        // 并行重拨 (否则错误凭据被并行拨号高频捶打, 熔断形同虚设), 直接返回错误。
+        if self.is_auth_paused() {
+            return Err(anyhow::anyhow!("pool is auth paused"));
+        }
+
         // 路径 2: 预热池耗尽 → 即时并行拨号 (信号量限流) + 与后台补货竞争
         //
         // 并发拨号限流: 用信号量把瞬时同时进行的 On-Demand 握手限制在
@@ -1686,6 +1799,9 @@ impl WarmPool {
         let cfg = self.cfg.clone();
         let brutal = self.brutal_state.clone();
         let stats = self.stats.clone();
+        let is_probe = self.is_probe.clone();
+        let created_at = self.created_at;
+        let last_auth_fail_ms = self.on_demand_last_auth_fail_ms.clone();
         let permit = self.on_demand_sem.clone().try_acquire_owned().ok();
         // on-demand 建连时刻的代次快照 ([POOL-03]): 回流时若已跨越 purge 代次,
         // 该隧道会在派发时被丢弃。
@@ -1701,17 +1817,62 @@ impl WarmPool {
                 // permit 在此持有: block 结束 drop → 信号量释放 (允许下一条 on-demand)
                 let _permit = permit;
                 let start = Instant::now();
-                let res = Box::pin(Self::connect_upstream(&cfg, &brutal)).await;
-                if let Ok(ref _t) = res {
-                    let elapsed = start.elapsed().as_millis() as u64;
-                    let unpaused = stats
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .record_latency(elapsed);
-                    if unpaused {
-                        tracing::info!("WarmPool: on-demand 建连成功, 解除认证暂停并重置失败计数");
+                let update_time_offset = !is_probe.load(Ordering::Acquire);
+                let res = Box::pin(Self::connect_upstream(&cfg, &brutal, update_time_offset)).await;
+                match &res {
+                    Ok(_) => {
+                        let elapsed = start.elapsed().as_millis() as u64;
+                        let unpaused = stats
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_latency(elapsed);
+                        if unpaused {
+                            tracing::info!(
+                                "WarmPool: on-demand 建连成功, 解除认证暂停并重置失败计数"
+                            );
+                        }
+                        debug!("WarmPool: On-Demand 即时建连就绪 ({}ms)", elapsed);
                     }
-                    debug!("WarmPool: On-Demand 即时建连就绪 ({}ms)", elapsed);
+                    Err(e) => {
+                        // [POOL-02] on-demand 重拨失败同样计入失败/认证熔断统计,
+                        // 与 builder 同口径 (AuthFailure downcast); 但对认证失败做 2s 突发去抖,
+                        // 防止冷池并发 16 条拨号在单次瞬态丢包中瞬间凑满 5/5 触发 5 分钟熔断。
+                        let is_auth = e.downcast_ref::<AuthFailure>().is_some();
+                        let should_record = if is_auth {
+                            const AUTH_FAIL_DEBOUNCE_MS: u64 = 2_000;
+                            let now_ms =
+                                (created_at.elapsed().as_millis() as u64).saturating_add(1);
+                            let mut prev = last_auth_fail_ms.load(Ordering::Acquire);
+                            loop {
+                                if prev != 0 && now_ms.saturating_sub(prev) < AUTH_FAIL_DEBOUNCE_MS
+                                {
+                                    break false;
+                                }
+                                match last_auth_fail_ms.compare_exchange_weak(
+                                    prev,
+                                    now_ms,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) {
+                                    Ok(_) => break true,
+                                    Err(actual) => prev = actual,
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        if should_record {
+                            let just_paused = {
+                                let mut stats = stats.write().unwrap_or_else(|e| e.into_inner());
+                                stats.record_failure_typed(is_auth)
+                            };
+                            if just_paused {
+                                tracing::warn!(
+                                    "WarmPool: on-demand 重拨连续认证失败达阈值, 进入熔断暂停"
+                                );
+                            }
+                        }
+                    }
                 }
                 res
             };
@@ -2107,5 +2268,125 @@ mod warm_pool_dispatch_tests {
         // 下一次派发: 旧代次隧道必须被立即丢弃, 不得返回给业务。
         assert!(pool.pop_valid_tunnel().await.is_none());
         pool.shutdown();
+    }
+
+    /// 无限重复同一条 5 字节空 TLS record (0x16 + version + len=0) 的流:
+    /// 模拟恶意/故障对端持续喂空记录吊死握手 —— 每轮读取都成功, 单轮超时
+    /// 永不触发, 只有记录数/字节数/总 deadline 上限能救。
+    struct EmptyRecordStream;
+
+    impl tokio::io::AsyncRead for EmptyRecordStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            const RECORD: [u8; 5] = [0x16, 0x03, 0x03, 0x00, 0x00];
+            let unfilled = buf.initialize_unfilled();
+            let n = unfilled.len();
+            for (i, b) in unfilled.iter_mut().enumerate() {
+                *b = RECORD[i % RECORD.len()];
+            }
+            buf.advance(n);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 回归 [POOL-01]: read_server_handshake 面对持续发送空 TLS record 的对端
+    /// 必须在记录数上限处快速失败退出, 不得永久挂死 (挂死会卡住 builder 补池)。
+    #[tokio::test]
+    async fn handshake_fails_fast_on_empty_record_flood() {
+        let mut stream = EmptyRecordStream;
+        // 记录数上限 32: 若无上限, 此循环将永远读不完 (每次 poll 都成功喂 5 字节)。
+        let res =
+            tokio::time::timeout(Duration::from_secs(5), read_server_handshake(&mut stream)).await;
+        match res {
+            Ok(Err(e)) => assert!(
+                e.to_string().contains("记录数"),
+                "错误应指向记录数上限触顶, 实际: {e}"
+            ),
+            Ok(Ok(_)) => panic!("空记录流不得完成握手"),
+            Err(_) => panic!("read_server_handshake 被空记录流挂死 (记录数上限未生效)"),
+        }
+    }
+
+    /// 回归 [POOL-02]: 冷池触发 auth_pause 后, get() 的 on-demand 路径必须立即
+    /// 返回 Err —— 不得绕过熔断并行重拨 (否则错误凭据被高频捶打且熔断失效)。
+    #[tokio::test]
+    async fn get_returns_err_immediately_when_auth_paused() {
+        let pool = test_pool();
+        // 模拟冷池连续 5 次认证失败 (has_ever_succeeded=false) → 触发 5 分钟熔断暂停。
+        {
+            let mut stats = pool.stats.write().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..5 {
+                stats.record_failure_typed(true);
+            }
+        }
+        assert!(pool.is_auth_paused(), "前置条件: 池应处于认证熔断暂停");
+
+        let start = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(3), pool.get()).await;
+        match res {
+            Ok(Err(e)) => assert!(
+                e.to_string().contains("auth paused"),
+                "错误信息应指向熔断: {e}"
+            ),
+            Ok(Ok(_)) => panic!("auth_pause 期间不得派发隧道"),
+            Err(_) => panic!("auth_pause 期间的 get() 应立即返回 Err, 不得苦等后台补货"),
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "熔断暂停中的 get() 不得拖延, 实测 {:?}",
+            start.elapsed()
+        );
+        pool.shutdown();
+    }
+
+    /// 探针模式 TIME_SYNC 隔离: `update_time_offset = false` 时正常解析 cipher agility
+    /// 标志, 但不得覆写全局 `TIME_OFFSET` (防止节点测速干扰活跃主连接的时钟偏移)。
+    #[test]
+    fn probe_time_sync_does_not_mutate_global_time_offset() {
+        let _g = crate::time_sync::tests::TEST_LOCK.lock().unwrap();
+        let _restore = crate::time_sync::tests::OffsetGuard;
+        crate::time_sync::tests::reset_offset();
+
+        // 选 +120s 偏移 (在 86400s 合法范围内, 非探针模式必然会写入 TIME_OFFSET)
+        let drifted_server_time = crate::time_sync::local_now_sec() + 120;
+        let mut frame = [0u8; 10];
+        frame[0] = 0x01;
+        frame[1] = crate::crypto::cipher::PROTO_VER_AGILITY;
+        frame[2..10].copy_from_slice(&drifted_server_time.to_be_bytes());
+        let agility = process_time_sync_frame_opt(&frame, false).expect("探针帧解析应成功");
+        assert!(agility, "PROTO_VER_AGILITY 应返回 true");
+        let delta =
+            (crate::time_sync::now_sec() as i64 - crate::time_sync::local_now_sec() as i64).abs();
+        assert!(
+            delta <= 1,
+            "探针模式不得修改全局 TIME_OFFSET, 实际偏差 {delta}s"
+        );
+    }
+
+    /// shutdown() 锁竞争时仍递增 purge_gen, 且 pop_valid_tunnel() 在停机后拒绝派发并清空队列。
+    #[tokio::test]
+    async fn shutdown_bumps_gen_and_pop_clears_when_lock_was_contended() {
+        let pool = test_pool();
+        let (tunnel, _server) = make_loopback_tunnel().await;
+        let old_gen = pool.purge_gen.load(Ordering::SeqCst);
+
+        let mut q = pool.queue.lock().await;
+        q.push_back((old_gen, tunnel));
+        pool.shutdown();
+        assert_eq!(
+            pool.purge_gen.load(Ordering::SeqCst),
+            old_gen + 1,
+            "shutdown 锁竞争时仍必须递增 purge_gen"
+        );
+        drop(q);
+
+        assert!(
+            pool.pop_valid_tunnel().await.is_none(),
+            "shutdown 后的 pop_valid_tunnel 不得派发任何隧道"
+        );
+        assert!(pool.queue.lock().await.is_empty());
     }
 }

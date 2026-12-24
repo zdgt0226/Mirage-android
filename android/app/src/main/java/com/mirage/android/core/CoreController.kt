@@ -47,7 +47,8 @@ object CoreController {
                 bound = false
             }
             running.value = false
-            bindRequested = false
+            // [ANDROID-09] 不清 bindRequested: binderDied 只表示远端服务实例死亡,
+            // bindService 注册的 ServiceConnection 依然有效 (见 bindRequested 的说明)。
             callbacks.forEach { cb -> runCatching { cb.onStateChanged(false) } }
         }
     }
@@ -95,7 +96,9 @@ object CoreController {
                 bound = false
             }
             running.value = false
-            bindRequested = false
+            // [ANDROID-09] 不清 bindRequested: onServiceDisconnected 只表示远端服务实例
+            // 断开, ServiceConnection 依然有效, 服务恢复时系统会自动回调
+            // onServiceConnected; 此时清零会让 unbind() 短路跳过 unbindService(conn)。
             callbacks.forEach { cb -> runCatching { cb.onStateChanged(false) } }
         }
     }
@@ -105,6 +108,13 @@ object CoreController {
      *
      * unbindService 对未绑定的 connection 会抛 IllegalArgumentException, 因此必须
      * 单独记录「已请求绑定」这个事实, 不能复用 bound。
+     *
+     * [ANDROID-09] 该标志只在 [bind] 成功注册时置 true, 且只在 [unbind] 调用
+     * unbindService(conn) 之后置 false。onServiceDisconnected / binderDied **不得**
+     * 清零: 它们只表示远端服务实例断开, 而 Android 侧经 bindService 注册的
+     * ServiceConnection 依然有效, 系统会在服务恢复时自动回调 onServiceConnected。
+     * 若在断开时清零, 后续 unbind() 会因 !bindRequested 短路跳过 unbindService(conn),
+     * 造成绑定泄漏 —— BIND_AUTO_CREATE 这条保活引用永远撤不掉, :core 进程无法退出。
      */
     @Volatile
     private var bindRequested = false

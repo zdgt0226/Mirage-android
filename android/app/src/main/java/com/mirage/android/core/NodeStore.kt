@@ -141,13 +141,32 @@ object NodeStore {
         }
     }
 
+    /**
+     * 删除 [removedIndex] 处节点后, 新选中下标的纯计算 ([ANDROID-11])。
+     *
+     * 旧实现只在 `sel >= list.size` 时钳位: 删除选中节点**之前**的节点时,
+     * 选中下标未递减, 会指向下一个节点, UI 显示与用户选中不一致。
+     *
+     * - 删后列表为空 → -1 (无选中), 不得写 0;
+     * - 删除位置在选中节点之前 → 选中下标减一并钳位;
+     * - 选中下标越界 (如删掉末尾节点) → 钳位到最后一个;
+     * - 其余 (删除选中节点之后, 或未选中 -1) → 保持不变。
+     */
+    internal fun nextSelectedAfterRemoval(removedIndex: Int, currentSelected: Int, newSize: Int): Int {
+        if (newSize <= 0) return -1
+        if (removedIndex < currentSelected) return (currentSelected - 1).coerceIn(0, newSize - 1)
+        if (currentSelected >= newSize) return newSize - 1
+        return currentSelected
+    }
+
     fun removeNode(ctx: Context, index: Int) {
         val list = getNodes(ctx).toMutableList()
         if (index in list.indices) {
+            val oldSel = getSelected(ctx)
             list.removeAt(index)
             saveNodes(ctx, list)
-            val sel = getSelected(ctx)
-            if (sel >= list.size) setSelected(ctx, (list.size - 1).coerceAtLeast(0))
+            // [ANDROID-11] 按删除位置联动修正选中下标 (删前方递减 / 删空写 -1)。
+            setSelected(ctx, nextSelectedAfterRemoval(index, oldSel, list.size))
         }
     }
 

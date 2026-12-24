@@ -164,12 +164,13 @@ class NodeRepository(private val context: Context) {
             current.removeAt(index)
             _nodes.value = current
             saveNodes(current)
-            val sel = _selectedIndex.value
-            if (current.isEmpty()) {
-                setSelected(-1)
-            } else if (sel >= current.size) {
-                setSelected(current.size - 1)
-            }
+            // [ANDROID-11] 按删除位置联动修正选中下标: 删选中节点之前的节点须递减,
+            // 删后列表为空写 -1; 不再只在越界时钳位 (旧逻辑会导致选中节点漂移)。
+            setSelected(
+                com.mirage.android.core.NodeStore.nextSelectedAfterRemoval(
+                    index, _selectedIndex.value, current.size
+                )
+            )
         }
     }
 

@@ -8,6 +8,10 @@
 
 use anyhow::{anyhow, Result};
 
+/// URI `pool_size`/`pool` 参数的硬上限 ([CORE-05]): 防恶意/故障 URI 传入超大值
+/// 导致 `VecDeque::with_capacity` panic 或 OOM abort。WarmPool::new 入口另有同值 clamp 兑底。
+pub const MAX_URI_POOL_SIZE: usize = 64;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeUri {
     pub password: String,
@@ -96,7 +100,8 @@ impl NodeUri {
                 } else if k == "pool_size" || k == "pool" {
                     if let Ok(s) = v.parse::<usize>() {
                         if s > 0 {
-                            pool_size = Some(s);
+                            // [CORE-05] clamp 到 1..=MAX_URI_POOL_SIZE, 防恶意 URI OOM
+                            pool_size = Some(s.clamp(1, MAX_URI_POOL_SIZE));
                         }
                     }
                 } else if k == "udp_mux" || k == "mux" {
@@ -217,6 +222,30 @@ mod tests {
         // 未来新增参数不应让旧解析器炸掉
         let n = NodeUri::parse("mirage://p@h:1?sni=x.com&future=1").unwrap();
         assert_eq!(n.sni, "x.com");
+    }
+
+    #[test]
+    fn pool_size_clamped_to_max_uri_pool_size() {
+        // [CORE-05] 恶意/故障 URI: 超大 pool_size 必须被 clamp 到 MAX_URI_POOL_SIZE,
+        // 不得透传到 WarmPool 触发超大 VecDeque::with_capacity (panic/OOM)。
+        let n = NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&pool_size=99999999")
+            .unwrap();
+        assert_eq!(n.pool_size, Some(MAX_URI_POOL_SIZE));
+        assert_eq!(n.pool_size, Some(64));
+
+        // `pool=` 别名同样受 clamp 约束
+        let n = NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&pool=99999999").unwrap();
+        assert_eq!(n.pool_size, Some(MAX_URI_POOL_SIZE));
+
+        // 边界值恰好 64 不受影响; 正常小值透传
+        let n = NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&pool_size=64").unwrap();
+        assert_eq!(n.pool_size, Some(64));
+        let n = NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&pool_size=8").unwrap();
+        assert_eq!(n.pool_size, Some(8));
+
+        // pool_size=0 仍按缺省忽略 (None), clamp 不改变原有语义
+        let n = NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com&pool_size=0").unwrap();
+        assert_eq!(n.pool_size, None);
     }
 
     #[test]

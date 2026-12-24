@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use std::sync::{OnceLock, RwLock};
 use tracing::debug;
 
-use crate::geo::{match_geoip_code, match_geosite_tag, Ipv4Cidr};
+use crate::geo::{match_geoip_code, match_geosite_tag, IpCidr, Ipv4Cidr, Ipv6Cidr};
 
 /// 规则动作
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,7 +68,9 @@ pub enum ConditionKind {
     DomainExact(String),
     DomainKeyword(String),
     DomainRegex(String, Option<regex::Regex>),
-    IpCidr(String, Option<Ipv4Cidr>),
+    /// [CORE-02] 双栈 CIDR 条件: 解析阶段已严格校验 (非法 IP / 非法前缀一律拒绝),
+    /// 不再持有 `Option` 空 CIDR 占位 (防止 unwrap_or(32) 掩盖非法前缀放大成 /1)。
+    IpCidr(String, IpCidr),
     Port(Vec<u16>, Vec<(u16, u16)>), // 单端口列表 + 端口范围区间 (min, max)
     Protocol(String),                // "tcp" | "udp"
 }
@@ -133,13 +135,31 @@ impl ConditionKind {
                 }
             }
             ConditionKind::IpCidr(_, cidr) => {
-                if let (Some(IpAddr::V4(v4)), Some(c)) = (ip, cidr) {
-                    if is_fake_ip(IpAddr::V4(v4)) {
-                        return false;
+                let Some(ip_addr) = ip else {
+                    return false;
+                };
+                match (ip_addr, cidr) {
+                    (IpAddr::V4(v4), IpCidr::V4(c)) => {
+                        // 所有 CIDR 规则均跳过 Fake-IP: 既防止 0.0.0.0/0 误伤, 也避免
+                        // sys_fake_ip_guard 在步骤 2 抢先截走国内域名 (步骤 3 CN 直连必须先于兜底);
+                        // Fake-IP 在 default_action=direct 下的代理保护在步骤 5 兜底前独立执行。
+                        if is_fake_ip(ip_addr) {
+                            return false;
+                        }
+                        c.contains(v4)
                     }
-                    c.contains(v4)
-                } else {
-                    false
+                    (IpAddr::V6(v6), IpCidr::V6(c)) => c.contains(v6),
+                    (IpAddr::V6(v6), IpCidr::V4(c)) => {
+                        // IPv4-mapped IPv6 (::ffff:a.b.c.d) 归一后匹配 V4 CIDR
+                        let Some(v4) = v6.to_ipv4_mapped() else {
+                            return false;
+                        };
+                        if is_fake_ip(IpAddr::V4(v4)) {
+                            return false;
+                        }
+                        c.contains(v4)
+                    }
+                    (IpAddr::V4(_), IpCidr::V6(_)) => false,
                 }
             }
             ConditionKind::Port(singles, ranges) => {
@@ -860,6 +880,20 @@ pub fn route_decision_sourced(
 
     // 5. 回退至默认动作 (境外未命中规则默认走 proxy)
     let action = r.default_action;
+    // [CORE-07] Fake-IP 兜底代理保护: 经过用户规则与 CN 域名直连后仍未命中的 Fake-IP 流量,
+    // 即使 default_action 设为 Direct 也绝不可落入裸 Fake-IP 直连, 强制拉回 Proxy。
+    if action == RuleAction::Direct && ip.is_some_and(is_fake_ip) {
+        record_rule_hit(
+            "sys_fake_ip_guard",
+            "Fake-IP 虚拟网段代理保护 (系统保护)",
+            RuleAction::Proxy.as_str(),
+        );
+        return (
+            RuleAction::Proxy,
+            DecisionSource::Rule,
+            "Rule: Fake-IP 虚拟网段代理保护 (系统保护)".to_string(),
+        );
+    }
     (
         action,
         DecisionSource::Default,
@@ -1037,6 +1071,15 @@ pub fn strip_and_inject_rules(raw_rules_json: &str) -> String {
 
 /// 设置自定义规则 (经过 strip_and_inject 安全清洗与注入)
 pub fn set_custom_rules(json: &str) -> bool {
+    // [CORE-13] 非法 JSON / 非 Object 根必须在注入前拒绝: 直接返回 false 并保留既有规则,
+    // 严禁回退成空规则覆盖用户已生效配置。
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(v) if v.is_object() => {}
+        _ => {
+            debug!("[ROUTER] set_custom_rules 拒绝非法 JSON 输入, 保留既有规则");
+            return false;
+        }
+    }
     let sanitized = strip_and_inject_rules(json);
     let parsed: Result<serde_json::Value, _> = serde_json::from_str(&sanitized);
     let Ok(v) = parsed else { return false };
@@ -1151,21 +1194,49 @@ fn parse_condition_kind(kind: &str, pattern: &str) -> Option<ConditionKind> {
             Some(ConditionKind::DomainRegex(pattern.to_string(), re))
         }
         "cidr" | "ip_cidr" => {
-            let cidr = if let Some(slash) = pattern.find('/') {
-                let ip_str = &pattern[..slash].trim();
-                let prefix = pattern[slash + 1..].trim().parse::<u8>().unwrap_or(32);
-                ip_str
-                    .parse::<std::net::Ipv4Addr>()
-                    .ok()
-                    .map(|ip| Ipv4Cidr::new(ip, prefix))
-            } else {
-                pattern
-                    .trim()
-                    .parse::<std::net::Ipv4Addr>()
-                    .ok()
-                    .map(|ip| Ipv4Cidr::new(ip, 32))
+            // [CORE-02] 双栈严格解析: 非法 IP / 非法前缀 (如 /33、/129、/abc) 一律返回 None,
+            // 由 strip_and_inject_rules 过滤拒绝, 严禁 unwrap_or(32) 掩盖非法前缀。
+            let p = pattern.trim();
+            let (ip_part, prefix_part) = match p.find('/') {
+                Some(i) => (p[..i].trim(), Some(p[i + 1..].trim())),
+                None => (p, None),
             };
-            Some(ConditionKind::IpCidr(pattern.to_string(), cidr))
+            if ip_part.is_empty() {
+                return None;
+            }
+            if let Ok(ip_v4) = ip_part.parse::<std::net::Ipv4Addr>() {
+                let prefix = match prefix_part {
+                    None => 32u8, // 单 IP 默认 /32
+                    Some(s) => {
+                        let v: u32 = s.parse().ok()?; // 严格整数解析, 拒绝对 /abc /+1 /33.0
+                        if v > 32 {
+                            return None;
+                        }
+                        v as u8
+                    }
+                };
+                return Some(ConditionKind::IpCidr(
+                    pattern.to_string(),
+                    IpCidr::V4(Ipv4Cidr::new(ip_v4, prefix)),
+                ));
+            }
+            if let Ok(ip_v6) = ip_part.parse::<std::net::Ipv6Addr>() {
+                let prefix = match prefix_part {
+                    None => 128u8, // 单 IP 默认 /128
+                    Some(s) => {
+                        let v: u32 = s.parse().ok()?;
+                        if v > 128 {
+                            return None;
+                        }
+                        v as u8
+                    }
+                };
+                return Some(ConditionKind::IpCidr(
+                    pattern.to_string(),
+                    IpCidr::V6(Ipv6Cidr::new(ip_v6, prefix)),
+                ));
+            }
+            None
         }
         "port" => {
             let (singles, ranges) = parse_ports(pattern);
@@ -1413,9 +1484,13 @@ mod tests {
         let dec2 = route_decision(None, Some(lan_ip), Some(80), Some("tcp"));
         assert_eq!(dec2, RuleAction::Direct);
 
-        // 3. Domestic Baidu connection through Fake-IP MUST match CN rule / fallback -> Direct
+        // 3. Domestic Baidu connection through Fake-IP MUST match CN domain direct (not hijacked by sys_fake_ip_guard)
         let dec3 = route_decision(Some("www.baidu.com"), Some(fake_ip), Some(443), Some("tcp"));
-        assert_eq!(dec3, RuleAction::Direct);
+        assert_eq!(
+            dec3,
+            RuleAction::Direct,
+            "国内域名走 Fake-IP 必须命中步骤 3 CN 域名直连, 不得被 sys_fake_ip_guard 劫持走代理"
+        );
 
         // 4. Foreign domain without explicit rule over Fake-IP MUST fall back to default_action (Proxy)
         let dec4 = route_decision(Some("twitter.com"), Some(fake_ip), Some(443), Some("tcp"));
@@ -2034,5 +2109,134 @@ mod tests {
             route_decision_sourced(Some("bilibili.com"), None, Some(443), Some("tcp"));
         assert_eq!(action_mode, RuleAction::Proxy);
         assert_eq!(source_mode, DecisionSource::GlobalMode);
+    }
+
+    /// [CORE-02] 非法 IPv4/IPv6 CIDR 前缀必须被 parse_condition_kind 拒绝 (返回 None),
+    /// 不得被 unwrap_or(32) 掩盖或截断放大成 /1 匹配全网。
+    #[test]
+    fn test_cidr_strict_parsing_rejects_invalid_prefix() {
+        // 非法 IPv4 前缀
+        assert!(parse_condition_kind("cidr", "203.0.113.0/33").is_none());
+        assert!(parse_condition_kind("cidr", "203.0.113.0/255").is_none());
+        assert!(parse_condition_kind("cidr", "203.0.113.0/abc").is_none());
+        assert!(parse_condition_kind("cidr", "203.0.113.0/").is_none());
+        // 非法 IP
+        assert!(parse_condition_kind("cidr", "203.0.113.999/24").is_none());
+        assert!(parse_condition_kind("cidr", "example.com/24").is_none());
+        // 非法 IPv6 前缀
+        assert!(parse_condition_kind("ip_cidr", "2001:db8::/129").is_none());
+        assert!(parse_condition_kind("ip_cidr", "2001:db8::/256").is_none());
+        assert!(parse_condition_kind("ip_cidr", "2001:db8::/abc").is_none());
+        // 合法边界: /32 与 /128 及单 IP 缺省前缀
+        assert!(parse_condition_kind("cidr", "203.0.113.0/32").is_some());
+        assert!(parse_condition_kind("cidr", "203.0.113.7").is_some());
+        assert!(parse_condition_kind("cidr", "2001:db8::/128").is_some());
+        assert!(parse_condition_kind("cidr", "2001:db8::").is_some());
+
+        // 端到端: 非法 CIDR 条件被 strip_and_inject_rules 过滤, 规则不生效 (绝不放大为 /1)
+        let _guard = acquire_test_guard();
+        assert!(set_custom_rules(
+            r#"{"rules":[{"id":"r_bad","name":"Bad CIDR","enabled":true,"logic":"OR","conditions":[{"type":"cidr","pattern":"203.0.113.0/33"}],"action":"block"}],"default_action":"proxy"}"#
+        ));
+        let dec = route_decision(
+            None,
+            Some("203.0.113.5".parse().unwrap()),
+            Some(443),
+            Some("tcp"),
+        );
+        assert_eq!(
+            dec,
+            RuleAction::Proxy,
+            "非法 CIDR 规则必须被过滤, 203.0.113.5 不得被放大成 /1 拦截"
+        );
+    }
+
+    /// [CORE-02] IPv6 CIDR 规则正常匹配 2001:db8::/32, 且不误伤 /32 之外的地址;
+    /// IPv4-mapped IPv6 归一匹配 V4 CIDR。
+    #[test]
+    fn test_ipv6_cidr_rule_matching() {
+        let _guard = acquire_test_guard();
+        assert!(set_custom_rules(
+            r#"{"rules":[{"id":"r_v6","name":"IPv6 Doc Block","enabled":true,"logic":"OR","conditions":[{"type":"cidr","pattern":"2001:db8::/32"}],"action":"block"}],"default_action":"proxy"}"#
+        ));
+        let inside: IpAddr = "2001:db8::1".parse().unwrap();
+        // 注意: 2001:db8:1::1 的前 32 位仍为 2001:0db8, 实际仍在 /32 内 (必须命中);
+        // 任务书原例「不误伤 2001:db8:1::1」在技术上不成立 (该地址在 /32 内),
+        // 真正的段外地址用 fc00::1 (RFC 4193 ULA, 门禁保留段) 直接验证条件匹配。
+        let in_third_seg: IpAddr = "2001:db8:1::1".parse().unwrap();
+        assert_eq!(
+            route_decision(None, Some(inside), Some(443), Some("tcp")),
+            RuleAction::Block,
+            "2001:db8::1 必须命中 2001:db8::/32"
+        );
+        assert_eq!(
+            route_decision(None, Some(in_third_seg), Some(443), Some("tcp")),
+            RuleAction::Block,
+            "2001:db8:1::1 前 32 位仍为 2001:0db8, 属于 /32 内, 必须命中"
+        );
+
+        // 段外地址不得误伤: fc00::1 为 ULA, 经 route_decision 会被 LAN 短路拦截,
+        // 故直接验证 CIDR 条件匹配本身。
+        let cond_v6 = parse_condition_kind("cidr", "2001:db8::/32").unwrap();
+        assert!(cond_v6.matches(None, Some(inside), None, None));
+        assert!(
+            !cond_v6.matches(None, Some("fc00::1".parse().unwrap()), None, None),
+            "fc00::1 在 2001:db8::/32 之外, 不得误伤"
+        );
+
+        // IPv4-mapped IPv6 (::ffff:203.0.113.7) 归一匹配 V4 CIDR
+        let cond = parse_condition_kind("cidr", "203.0.113.0/24").unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
+        assert!(cond.matches(None, Some(mapped), None, None));
+        let mapped_out: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        assert!(!cond.matches(None, Some(mapped_out), None, None));
+    }
+
+    /// [CORE-07] default_action=direct 下 Fake-IP 必须命中 sys_fake_ip_guard 强制 Proxy,
+    /// 使 Fake-IP 保护在默认直连模式下真正生效, 不得泄露为 Direct。
+    #[test]
+    fn test_fake_ip_guard_effective_under_default_direct() {
+        let _guard = acquire_test_guard();
+        assert!(set_custom_rules(
+            r#"{"rules":[],"default_action":"direct"}"#
+        ));
+        let fake_ip: IpAddr = "198.18.0.10".parse().unwrap();
+        let (action, source, rule) =
+            route_decision_sourced(Some("example.com"), Some(fake_ip), Some(443), Some("tcp"));
+        assert_eq!(
+            action,
+            RuleAction::Proxy,
+            "default direct 下 Fake-IP 必须被 sys_fake_ip_guard 拉回 Proxy"
+        );
+        assert_eq!(source, DecisionSource::Rule);
+        // 决策理由格式为 "Rule: {规则名}", 命中规则名即 sys_fake_ip_guard 的展示名
+        assert!(
+            rule.contains("Fake-IP"),
+            "命中规则应为 sys_fake_ip_guard: {rule}"
+        );
+    }
+
+    /// [CORE-13] 非法 JSON 必须被 set_custom_rules 拒绝 (返回 false) 且保留既有规则,
+    /// 不得回退成空规则覆盖已生效配置。
+    #[test]
+    fn test_set_custom_rules_invalid_json_preserves_existing() {
+        let _guard = acquire_test_guard();
+        assert!(set_custom_rules(
+            r#"{"rules":[{"id":"r_keep","name":"Keep Example","enabled":true,"logic":"OR","conditions":[{"type":"domain_suffix","pattern":"example.com"}],"action":"block"}],"default_action":"proxy"}"#
+        ));
+
+        // 非法输入: 截断 JSON / 空串 / 非 Object 根
+        assert!(!set_custom_rules("{bad json"));
+        assert!(!set_custom_rules(""));
+        assert!(!set_custom_rules("[1,2,3]"));
+        assert!(!set_custom_rules("\"just a string\""));
+
+        // 既有规则必须原样保留
+        let dec = route_decision(Some("www.example.com"), None, Some(443), Some("tcp"));
+        assert_eq!(
+            dec,
+            RuleAction::Block,
+            "非法 JSON 被拒后, 此前已加载的规则必须保留"
+        );
     }
 }

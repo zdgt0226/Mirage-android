@@ -211,6 +211,7 @@ class CoreManager private constructor(private val context: Context) {
                 val updatedInfo = existing.copy(
                     name = coreName,
                     version = "自定义版本 ($abi)",
+                    abi = abi,
                     filePath = newPath.absolutePath,
                     fileSize = newPath.length(),
                     sha256 = computedSha256,
@@ -285,12 +286,17 @@ class CoreManager private constructor(private val context: Context) {
             val arr = JSONArray(customRaw)
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                val apiUrl = o.getString("releasesApiUrl")
+                val prefix = o.optString("downloadPrefix").takeIf { it.isNotBlank() }
+                // 历史已持久化的非 HTTPS 自定义源同样在加载入口 fail-closed 过滤
+                if (!apiUrl.startsWith("https://")) continue
+                if (prefix != null && !prefix.startsWith("https://")) continue
                 list.add(
                     CoreSource(
                         id = o.getString("id"),
                         name = o.getString("name"),
-                        releasesApiUrl = o.getString("releasesApiUrl"),
-                        downloadPrefix = o.optString("downloadPrefix").takeIf { it.isNotBlank() },
+                        releasesApiUrl = apiUrl,
+                        downloadPrefix = prefix,
                         isBuiltin = false
                     )
                 )
@@ -344,6 +350,10 @@ class CoreManager private constructor(private val context: Context) {
 
         var lastException: Throwable? = null
         for (targetUrl in sourcesToTry) {
+            if (!targetUrl.startsWith("https://")) {
+                Log.w("Mirage", "[loader] 拒绝非 HTTPS 更新源: $targetUrl")
+                continue
+            }
             val res = runCatching {
                 val url = java.net.URL(targetUrl)
                 val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
@@ -432,6 +442,30 @@ class CoreManager private constructor(private val context: Context) {
     }
 
     /**
+     * 按 release 期望的 64 位 SHA-256 查找本地已安装内核, 并在返回前复算磁盘文件实际哈希
+     * (统一校验入口, 供 downloadAndImportRelease 与 CoreManagerDialog 共用)。
+     */
+    fun findVerifiedLocalCoreForRelease(release: OnlineReleaseInfo): CoreInfo? {
+        val expectedSha256 = release.expectedSha256?.trim()
+        if (expectedSha256.isNullOrBlank() || !expectedSha256.matches(Regex("^[0-9a-fA-F]{64}$"))) {
+            return null
+        }
+        val existing = _cores.value.firstOrNull { core ->
+            !core.isBuiltin &&
+                core.sha256.equals(expectedSha256, ignoreCase = true) &&
+                core.file?.exists() == true
+        } ?: return null
+        val existingFile = existing.file ?: return null
+        val diskSha = runCatching { calculateSha256(existingFile) }.getOrNull()
+        return if (diskSha != null && diskSha.equals(expectedSha256, ignoreCase = true)) {
+            existing
+        } else {
+            Log.w("Mirage", "[loader] 已有内核记录哈希匹配但磁盘文件校验失败 (${release.tagName}), 不予复用")
+            null
+        }
+    }
+
+    /**
      * 下载指定的 Release 资产并导入为活跃内核 (多镜像源自动容灾 + SHA-256 密码学强校验)
      */
     suspend fun downloadAndImportRelease(
@@ -448,21 +482,11 @@ class CoreManager private constructor(private val context: Context) {
             )
         }
 
-        // 1. 预先查重: 仅按 expectedSha256 匹配 (禁止按名称绕过哈希校验),
-        // 且复用前必须复算磁盘文件的实际哈希, 防止损坏/被篡改的旧文件混过。
-        val existing = _cores.value.firstOrNull { core ->
-            !core.isBuiltin &&
-                core.sha256.equals(expectedSha256, ignoreCase = true) &&
-                core.file?.exists() == true
-        }
+        // 1. 预先查重: 仅按 expectedSha256 匹配并复算磁盘文件实际哈希
+        val existing = findVerifiedLocalCoreForRelease(release)
         if (existing != null) {
-            val existingFile = existing.file
-            val diskSha = existingFile?.let { f -> runCatching { calculateSha256(f) }.getOrNull() }
-            if (diskSha != null && diskSha.equals(expectedSha256, ignoreCase = true)) {
-                Log.i("Mirage", "[loader] 本地已存在匹配该 Release 的内核 (${release.tagName}) 且磁盘校验通过, 避免重复下载")
-                return@withContext Result.success(existing)
-            }
-            Log.w("Mirage", "[loader] 已有内核记录哈希匹配但磁盘文件校验失败 (${release.tagName}), 重新下载")
+            Log.i("Mirage", "[loader] 本地已存在匹配该 Release 的内核 (${release.tagName}) 且磁盘校验通过, 避免重复下载")
+            return@withContext Result.success(existing)
         }
 
         // 2. 构造多镜像源下载候选列表 (对齐 GeoManager 机制)
@@ -546,7 +570,7 @@ class CoreManager private constructor(private val context: Context) {
                         importCore(
                             inputStream = input,
                             displayName = "Mirage-rs ${release.tagName}",
-                            expectedSha256 = release.expectedSha256
+                            expectedSha256 = expectedSha256
                         )
                     }
                     tempFile.delete()

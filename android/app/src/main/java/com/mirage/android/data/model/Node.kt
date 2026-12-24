@@ -18,23 +18,21 @@ data class Node(
      */
     val latencyTcpOnly: Boolean = false,
 ) {
+    /** 本 URI 的结构化拆分结果 (拆分规则见 [splitUriParts])。 */
+    private val uriParts: UriParts get() = splitUriParts(uri)
+
     val server: String get() {
-        val hp = uri.substringAfter("mirage://").substringBefore("#").substringAfterLast("@").substringBefore("?")
+        val hp = uriParts.authority
         return hp.substringBeforeLast(":").removePrefix("[").removeSuffix("]")
     }
 
-    val port: String get() {
-        val hp = uri.substringAfter("mirage://").substringBefore("#").substringAfterLast("@").substringBefore("?")
-        return hp.substringAfterLast(":").trimEnd('/')
-    }
+    val port: String get() = uriParts.authority.substringAfterLast(":").trimEnd('/')
 
-    val password: String get() {
-        val raw = uri.substringAfter("mirage://").substringBefore("#").substringBefore("?").substringBeforeLast("@")
-        return percentDecode(raw)
-    }
+    /** 密码 (百分号解码); 无凭据形态时为空串。 */
+    val password: String get() = uriParts.rawCred?.let { percentDecode(it) } ?: ""
 
     val sni: String get() {
-        val q = uri.substringBefore("#").substringAfter("?", "")
+        val q = uriParts.query
         return q.split("&").firstOrNull { it.startsWith("sni=") }
             ?.substringAfter("=")?.let { percentDecode(it) } ?: ""
     }
@@ -42,11 +40,11 @@ data class Node(
     /**
      * 是否启用前向保密 (PFS)。解析 query 中的 `pfs=` 参数:
      * `1` / `true` / `yes` / `on` (大小写不敏感) 视为启用, 其余 (含缺省) 视为未启用。
-     * 解析前先剥掉 `#fragment`, 避免锚点文本混进参数值。
-     * 与上游 `node_uri` 的解析口径对齐。
+     * 基于 [splitUriParts] 的结构化拆分: query 段已剥掉 `#fragment`, 且密码中的
+     * 字面 `#`/`?` 不会被误认作结构分隔符。与上游 `node_uri` 的解析口径对齐。
      */
     val pfs: Boolean get() {
-        val q = uri.substringBefore("#").substringAfter("?", "")
+        val q = uriParts.query
         val v = q.split("&").firstOrNull { it.startsWith("pfs=", ignoreCase = true) }
             ?.substringAfter("=") ?: return false
         return when (v.lowercase()) {
@@ -58,6 +56,43 @@ data class Node(
     val displayName: String get() = if (name.isNotBlank()) name else "$server:$port"
 
     companion object {
+        /**
+         * `mirage://` URI 的结构化拆分结果, 对齐上游 `NodeUri::parse` 的拆分口径:
+         *
+         * 1. 凭据以**最后一个** `@` 为界 —— 密码可能含字面 `@`/`:`/`?`/`#`
+         *    (如 `mirage://p#ss?x@host:443?...`), 按首个任一分隔符拆会把密码内
+         *    的字符误当结构分隔符, 截断密码并错认 host/sni;
+         * 2. host 段内先按**首个** `#` 拆掉 `fragment`, 再按**首个** `?` 拆出
+         *    `authority` 与 `query`;
+         * 3. 无 `@` (无凭据形态) 时 [rawCred] 为 null, 其余部分整体视作 host 段
+         *    (兼容兜底)。
+         */
+        private data class UriParts(
+            /** 最后一个 `@` 之前的凭据 (百分号编码形态; 无 `@` 时为 null)。 */
+            val rawCred: String?,
+            /** `host:port` 段 (可能是带方括号的 IPv6 字面量)。 */
+            val authority: String,
+            /** query 段 (不含前导 `?` 与尾部 `#fragment`)。 */
+            val query: String,
+            /** fragment 段 (不含前导 `#`; 无 fragment 时为空串)。 */
+            val fragment: String,
+        )
+
+        /** 按 [UriParts] 所述规则做结构化拆分。 */
+        private fun splitUriParts(uri: String): UriParts {
+            val body = uri.removePrefix(SCHEME)
+            val at = body.lastIndexOf('@')
+            val rawCred = if (at >= 0) body.substring(0, at) else null
+            val hostPortQueryFrag = if (at >= 0) body.substring(at + 1) else body
+            val hash = hostPortQueryFrag.indexOf('#')
+            val fragment = if (hash >= 0) hostPortQueryFrag.substring(hash + 1) else ""
+            val head = if (hash >= 0) hostPortQueryFrag.substring(0, hash) else hostPortQueryFrag
+            val q = head.indexOf('?')
+            val authority = if (q >= 0) head.substring(0, q) else head
+            val query = if (q >= 0) head.substring(q + 1) else ""
+            return UriParts(rawCred, authority, query, fragment)
+        }
+
         fun percentDecode(s: String): String {
             if (!s.contains('%')) return s
             val sb = StringBuilder(s.length)
@@ -101,8 +136,12 @@ data class Node(
         }
 
         fun uriOf(server: String, port: String, password: String, sni: String, pfs: Boolean = false): String {
-            val host = if (server.contains(":")) "[$server]" else server
-            val p = port.trim().ifEmpty { "443" }
+            // [ANDROID-12] 先剥用户可能已输入的方括号再判断是否补括号:
+            // 防止输入 `[2001:db8::1]` 生成 `[[2001:db8::1]]` 双括号非法 host。
+            val cleanServer = server.trim().removePrefix("[").removeSuffix("]")
+            val host = if (cleanServer.contains(":")) "[$cleanServer]" else cleanServer
+            // 端口合法性校验: 非数字/越界回退 443 (对齐上游 u16 且非 0 的口径)。
+            val p = port.trim().toIntOrNull()?.takeIf { it in 1..65535 }?.toString() ?: "443"
             val s = sni.trim().ifEmpty { "www.apple.com" }
             val base = "mirage://${percentEncode(password)}@$host:$p?sni=${percentEncode(s)}"
             return if (pfs) "$base&pfs=1" else base
@@ -110,7 +149,7 @@ data class Node(
 
         /** query 中是否显式包含 `pfs=` 参数 (大小写不敏感)。`#fragment` 里的不算。 */
         fun hasExplicitPfsParam(uri: String): Boolean {
-            val q = uri.substringBefore("#").substringAfter("?", "")
+            val q = splitUriParts(uri).query
             return q.split("&").any { it.startsWith("pfs=", ignoreCase = true) }
         }
 
@@ -118,23 +157,21 @@ data class Node(
          * 在 URI 上开启 / 关闭 `pfs` 参数: 保留协议头、凭据、host:port、其余 query
          * 参数以及末尾 `#fragment`; 先移除已有的 `pfs=` 参数, [enabled] 为 true 时
          * 再追加 `pfs=1`。用于保存粘贴链接时把用户勾选的开关落到 URI 上。
+         *
+         * [ANDROID-12] 凭据按最后一个 `@` 拆开, 只在 host 段的 query 上操作:
+         * 密码含字面 `#`/`?` 时不再被误认作 fragment/query 分隔符。
          */
         fun withPfs(uri: String, enabled: Boolean): String {
-            val hash = uri.indexOf("#")
-            val head = if (hash >= 0) uri.substring(0, hash) else uri
-            val frag = if (hash >= 0) uri.substring(hash) else ""
-            val q = head.indexOf("?")
-            val base = if (q >= 0) head.substring(0, q) else head
-            val params = if (q >= 0) {
-                head.substring(q + 1)
-                    .split("&")
-                    .filter { it.isNotEmpty() && !it.startsWith("pfs=", ignoreCase = true) }
-            } else {
-                emptyList()
-            }
+            val scheme = if (uri.startsWith(SCHEME)) SCHEME else ""
+            val parts = splitUriParts(uri)
+            val params = parts.query
+                .split("&")
+                .filter { it.isNotEmpty() && !it.startsWith("pfs=", ignoreCase = true) }
             val kept = if (enabled) params + "pfs=1" else params
             val qs = if (kept.isEmpty()) "" else "?" + kept.joinToString("&")
-            return base + qs + frag
+            val cred = parts.rawCred?.let { "$it@" } ?: ""
+            val frag = if (parts.fragment.isEmpty()) "" else "#" + parts.fragment
+            return scheme + cred + parts.authority + qs + frag
         }
 
         /**

@@ -40,6 +40,17 @@ impl Drop for TcpActiveGuard {
 /// 建连 (SYN→Established) 超时。catcher 被 SYN 接住后一般一个 RTT 内完成握手。
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// [TUN-09] 区分「对端 RST 异常重置」与「正常 FIN 关闭」。纯函数, 便于单测。
+///
+/// smoltcp 收到 RST 后 socket 直接进入 `Closed`; 正常双端 FIN 关闭在本地未关闭前
+/// 依次经历 `CloseWait` / `FinWait1` / `FinWait2` / `Closing` / `LastAck` /
+/// `TimeWait`, 双方全部关闭完毕后才到达 `Closed`。因此 `Closed && !local_closed`
+/// (本地从未调用过 close()) 只能是对端 RST 异常重置; 本地已主动关闭
+/// (local_closed=true) 后到达 `Closed` 属正常结束, 不得误判为 RST。
+fn is_peer_rst_closed(state: tcp::State, local_closed: bool) -> bool {
+    state == tcp::State::Closed && !local_closed
+}
+
 /// 一条已建立连接的共享状态: 读/写半程 (`into_split`) 与未拆分的 [`TunTcpStream`]
 /// 都经 `Arc` 共享它, 全部引用 drop 后才在 [`TunTcpInner::drop`] 里优雅 `close()`。
 struct TunTcpInner {
@@ -48,6 +59,9 @@ struct TunTcpInner {
     /// 建连时登记的连接代次: O(1) 句柄有效性校验, 防 smoltcp 槽位复用 (ABA)。
     conn_gen: u64,
     alive: Arc<AtomicBool>,
+    /// [TUN-09] 本地是否已主动发起关闭 (close()/poll_shutdown/Drop)。
+    /// 用于区分对端 RST (直接 Closed) 与正常双端 FIN 关闭 (排空后才 Closed)。
+    local_closed: AtomicBool,
 }
 
 impl TunTcpInner {
@@ -61,6 +75,9 @@ impl TunTcpInner {
         if !self.alive.swap(false, Ordering::Relaxed) {
             return;
         }
+        // [TUN-09] 登记本地主动关闭: 后续 poll_read 遇到 Closed 状态时
+        // 视为正常双端 FIN 结束 (EOF) 而非对端 RST。
+        self.local_closed.store(true, Ordering::Relaxed);
         {
             let mut g = lock_inner(&self.stack.inner);
             if self.is_current(&g) {
@@ -109,6 +126,11 @@ impl TunTcpInner {
                 }
                 Some(total)
             } else if !sock.may_recv() {
+                // [TUN-09] 对端 RST 异常重置 → ConnectionReset: 上层 relay 快速 abort
+                // 关闭, 而非当作正常 EOF 向远端发 close_notify/FIN 再白等 30s 排空。
+                if is_peer_rst_closed(sock.state(), self.local_closed.load(Ordering::Relaxed)) {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+                }
                 // 对端已 FIN → EOF
                 None
             } else {
@@ -227,6 +249,7 @@ impl TunTcpStream {
             handle,
             conn_gen,
             alive: Arc::new(AtomicBool::new(true)),
+            local_closed: AtomicBool::new(false),
         });
         let stream = Self {
             inner: Arc::clone(&inner),
@@ -808,6 +831,7 @@ async fn relay_proxy(
     let upload = async move {
         let mut up_bytes: u64 = 0;
         let mut timed_out = false;
+        let mut client_rst = false;
         let mut buf = [0u8; 65536];
         let mut timeout_dur = crate::tun::adaptive_idle::compute_adaptive_timeout(
             effective_ip,
@@ -850,7 +874,13 @@ async fn relay_proxy(
                         req_counter_up.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                Ok(Err(_)) => {
+                Ok(Err(e)) => {
+                    // [TUN-09] 客户端 RST 异常重置: 不向隧道发 close_notify/FIN,
+                    // 标记异常后由循环外快速 abort 关闭, 不再白等 30s 排空。
+                    if e.kind() == io::ErrorKind::ConnectionReset {
+                        client_rst = true;
+                        break;
+                    }
                     // 异常截断: 有物理 fd 时直接关传输写方向 (FIN) 让对端判截断,
                     // 而非伪造正常结束 (close_notify 语义是"完整收尾")。
                     if has_physical_fd {
@@ -881,7 +911,7 @@ async fn relay_proxy(
                 }
             }
         }
-        (up_bytes, timed_out)
+        (up_bytes, timed_out, client_rst)
     };
 
     let down_atomic = conn_down.clone();
@@ -981,9 +1011,14 @@ async fn relay_proxy(
             local_abort.abort();
             close_reason = crate::tun::adaptive_idle::CloseReason::ClientClosed;
         }
-        (u, u_timeout) = &mut upload => {
+        (u, u_timeout, u_client_rst) = &mut upload => {
             up = u;
-            if u_timeout {
+            if u_client_rst {
+                // [TUN-09] 客户端 RST 异常重置: abort() 回 RST 快速关闭,
+                // 不向远端发正常 FIN, 也不再白等 30s 排空下行。
+                local_abort.abort();
+                close_reason = crate::tun::adaptive_idle::CloseReason::Error;
+            } else if u_timeout {
                 // 双向共享 last_active 已达空闲超时: 不再排空续命, 直接结束释放连接,
                 // 避免 IdleTimeout 误排空造成 smoltcp socket 僵尸堆积。
                 close_reason = crate::tun::adaptive_idle::CloseReason::IdleTimeout;
@@ -1007,7 +1042,7 @@ async fn relay_proxy(
             // 空闲超时或异常截断 (已回送 RST): 不再排空, 直接结束;
             // 仅服务端正常 close_notify 时, 按 3s 短上限排空剩余上行请求。
             if !d_aborted && !d_timeout {
-                if let Some((u, _)) = drain_while_progressing(
+                if let Some((u, _, _)) = drain_while_progressing(
                     &mut upload,
                     &conn_up,
                     SERVER_CLOSED_UPLOAD_DRAIN_IDLE,
@@ -1520,6 +1555,7 @@ async fn relay_direct(
         let mut up_bytes: u64 = 0;
         let mut timed_out = false;
         let mut aborted = false;
+        let mut client_rst = false;
         let mut buf = [0u8; 65536];
         let mut timeout_dur = crate::tun::adaptive_idle::compute_adaptive_timeout(
             Some(target_ip),
@@ -1567,7 +1603,14 @@ async fn relay_direct(
                         req_counter_to.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                Ok(Err(_)) => break,
+                Ok(Err(e)) => {
+                    // [TUN-09] 客户端 RST 异常重置: 标记异常, 由循环外快速 abort 关闭
+                    // (当前 lr.read 的 Err 来源均为 ConnectionReset, 其他种类保持原 break 语义)。
+                    if e.kind() == io::ErrorKind::ConnectionReset {
+                        client_rst = true;
+                    }
+                    break;
+                }
                 Err(_) => {
                     timeout_dur = effective_idle_timeout(
                         timeout_dur,
@@ -1583,7 +1626,7 @@ async fn relay_direct(
                 }
             }
         }
-        (up_bytes, timed_out, aborted)
+        (up_bytes, timed_out, aborted, client_rst)
     };
     let down_atomic = conn_down.clone();
     let srv_flag_from = server_has_downloaded.clone();
@@ -1687,11 +1730,12 @@ async fn relay_direct(
             local_abort.abort();
             close_reason = crate::tun::adaptive_idle::CloseReason::ClientClosed;
         }
-        (u, u_timeout, u_aborted) = &mut to_tunnel => {
+        (u, u_timeout, u_aborted, u_client_rst) = &mut to_tunnel => {
             up = u;
-            if u_aborted {
-                // 写真实 socket 失败 (RST / ETIMEDOUT / EPIPE 等): 立即 abort() 回 RST 速断,
-                // 跳过 drain_while_progressing (等已断的远端响应无意义)。
+            if u_aborted || u_client_rst {
+                // 写真实 socket 失败 (RST / ETIMEDOUT / EPIPE 等) 或客户端 RST 异常重置
+                // ([TUN-09]): 立即 abort() 回 RST 速断, 跳过 drain_while_progressing
+                // (等已断的对端响应无意义, 也不再白等 30s 排空)。
                 local_abort.abort();
                 close_reason = crate::tun::adaptive_idle::CloseReason::Error;
             } else if u_timeout {
@@ -1720,7 +1764,7 @@ async fn relay_direct(
             } else {
                 close_reason = crate::tun::adaptive_idle::CloseReason::ServerClosed;
                 // 服务端正常关闭 (FIN): 按 3s 短上限排空剩余上行, 快收空闲连接。
-                if let Some((u, _, _)) =
+                if let Some((u, _, _, _)) =
                     drain_while_progressing(&mut to_tunnel, &conn_up, SERVER_CLOSED_UPLOAD_DRAIN_IDLE)
                         .await
                 {
@@ -2078,6 +2122,41 @@ mod tests {
             SERVER_CLOSED_UPLOAD_DRAIN_IDLE,
             std::time::Duration::from_secs(3)
         );
+    }
+
+    /// [TUN-09] 回归防线: 对端 RST 与正常 FIN 关闭的纯判定。
+    /// smoltcp 收到 RST 后直接进入 Closed; 正常双端 FIN 关闭在本地未关闭前
+    /// 处于 CloseWait / FinWait1 / FinWait2 / Closing / LastAck / TimeWait,
+    /// 双方关闭完毕后才到 Closed。只有 `Closed && !local_closed` 才是 RST。
+    #[test]
+    fn test_is_peer_rst_closed() {
+        // 对端 RST: 本地从未主动关闭却已到 Closed → 异常重置
+        assert!(is_peer_rst_closed(tcp::State::Closed, false));
+        // 本地已主动关闭 (close()/shutdown/Drop 置位), 双端 FIN 完毕后到达 Closed
+        // → 正常结束, 绝不可误判为 RST (否则上层会误 abort 并多发 RST)。
+        assert!(!is_peer_rst_closed(tcp::State::Closed, true));
+        // 其余所有状态 (含正常 FIN 收尾各阶段与建连阶段) 一律不是 RST。
+        for state in [
+            tcp::State::Listen,
+            tcp::State::SynSent,
+            tcp::State::SynReceived,
+            tcp::State::Established,
+            tcp::State::FinWait1,
+            tcp::State::FinWait2,
+            tcp::State::CloseWait,
+            tcp::State::Closing,
+            tcp::State::LastAck,
+            tcp::State::TimeWait,
+        ] {
+            assert!(
+                !is_peer_rst_closed(state, false),
+                "{state:?} (local_closed=false) 不得被误判为 RST"
+            );
+            assert!(
+                !is_peer_rst_closed(state, true),
+                "{state:?} (local_closed=true) 不得被误判为 RST"
+            );
+        }
     }
 
     /// Linux 下直连 socket 超时参数在真实 socket 上生效:

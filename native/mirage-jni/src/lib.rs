@@ -35,7 +35,12 @@ static RUNTIME: Mutex<Option<Arc<RunState>>> = Mutex::new(None);
 static CURRENT_POOL_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(16);
 static CURRENT_NODE_URI: Mutex<Option<String>> = Mutex::new(None);
 /// 故障切换看门狗的代次。每次 start() 递增, 旧实例据此自行退出 (防多实例并发)。
+/// stop() 同样递增: 使旧看门狗立即失效, 不得对新会话做热切换/重启请求 ([JNI-03])。
 static WATCHDOG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// [JNI-02] setNode / 看门狗热切换 (switch_engine_to) 的串行锁: 保证
+/// "stack.swap_engine + CURRENT_NODE_URI 更新" 原子完成, 防两条切换路径交错导致
+/// URI 指向错误引擎。锁序: 先 ENGINE_SWAP_LOCK 后 RUNTIME (无反向路径, 无死锁)。
+static ENGINE_SWAP_LOCK: Mutex<()> = Mutex::new(());
 
 /// 最近一次看门狗判定「连接异常」的单调时刻 (毫秒)。0 = 当前没有未消解的异常。
 ///
@@ -518,6 +523,20 @@ fn redact_uri(uri: &str) -> String {
     }
 }
 
+/// [JNI-03] 看门狗会话是否仍属当前: 代次仍为本实例, 且 RUNTIME 当前栈仍是本任务
+/// 持有的同一个 Arc。任一失效 (stop / 整核重启 / 更新的看门狗接手) 都不得再把
+/// 旧会话的决策 (热切换 / 事件下发) 应用到新会话。
+fn watchdog_session_is_current(my_gen: u64, stack: &Arc<TunStack>) -> bool {
+    if WATCHDOG_GEN.load(Ordering::SeqCst) != my_gen {
+        return false;
+    }
+    RUNTIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| Arc::ptr_eq(&s.stack, stack))
+}
+
 /// 故障切换看门狗 (下沉方案 P2)。
 ///
 /// 职责边界见 `docs/CORE_OFFLOAD_PLAN.md`:
@@ -555,9 +574,14 @@ fn spawn_failover_watchdog() {
 
         loop {
             let policy = failover::policy();
-            let interval = std::time::Duration::from_secs(
-                (policy.interval_sec.max(5) + policy.backoff_sec + dynamic_backoff_sec) as u64,
-            );
+            // [CORE-11] u64 饱和加法 + clamp 到 5..=3600s: 旧 u32 加法遇超大
+            // interval_sec/backoff_sec 会溢出 panic (debug 构建), 且无界间隔会让
+            // 故障切换永久失效。
+            let interval_secs = (policy.interval_sec.max(5) as u64)
+                .saturating_add(policy.backoff_sec as u64)
+                .saturating_add(dynamic_backoff_sec as u64)
+                .min(3600);
+            let interval = std::time::Duration::from_secs(interval_secs);
             tokio::time::sleep(interval).await;
 
             // 已有更新的看门狗接手, 本实例退出。
@@ -650,6 +674,12 @@ fn spawn_failover_watchdog() {
                     policy.restart_delay_ms as u64,
                 ))
                 .await;
+                // [JNI-03] 重启等待后复查会话归属: 睡眠期间可能已 stop/重启/新看门狗
+                // 接手 —— 过时即退出, 绝不把旧会话的重启请求事件发给新会话。
+                if !watchdog_session_is_current(my_gen, &stack) {
+                    tracing::debug!("[failover] 会话已过时 (gen/stack 不匹配), 退出 (gen={my_gen})");
+                    return;
+                }
                 failover::emit_event(
                     failover::EVENT_RESTART_REQUESTED,
                     current.as_deref().unwrap_or(""),
@@ -670,6 +700,11 @@ fn spawn_failover_watchdog() {
                             policy.restart_delay_ms as u64,
                         ))
                         .await;
+                        // [JNI-03] 重启等待后复查会话归属, 过时即退出 (同上)。
+                        if !watchdog_session_is_current(my_gen, &stack) {
+                            tracing::debug!("[failover] 会话已过时 (gen/stack 不匹配), 退出 (gen={my_gen})");
+                            return;
+                        }
                         failover::emit_event(
                             failover::EVENT_RESTART_REQUESTED,
                             current.as_deref().unwrap_or(""),
@@ -681,11 +716,22 @@ fn spawn_failover_watchdog() {
                 candidates[0].uri.clone()
             };
 
+            // [JNI-03] 测速可能耗时数秒 (多候选 × 3s 超时), 期间可能已 stop/重启/
+            // 新看门狗接手: 热切换与事件下发前复查代次与会话栈, 绝不把旧会话
+            // 的决策应用到新会话。
+            if !watchdog_session_is_current(my_gen, &stack) {
+                tracing::debug!("[failover] 会话已过时 (gen/stack 不匹配), 退出 (gen={my_gen})");
+                return;
+            }
+
             // 热切换: 与 setNode 同路径, 不需要新的 TUN fd。
             match switch_engine_to(&stack, &chosen) {
                 Ok(()) => {
                     dynamic_backoff_sec = 0;
                     tracing::info!("[failover] 内核已热切换: {}", redact_uri(&chosen));
+                    if !watchdog_session_is_current(my_gen, &stack) {
+                        return;
+                    }
                     failover::emit_event(failover::EVENT_SWITCHED, &chosen);
                 }
                 Err(e) => {
@@ -694,6 +740,9 @@ fn spawn_failover_watchdog() {
                         "[failover] 热切换失败 ({e}), 请求外壳重启: {}",
                         redact_uri(&chosen)
                     );
+                    if !watchdog_session_is_current(my_gen, &stack) {
+                        return;
+                    }
                     failover::emit_event(failover::EVENT_RESTART_REQUESTED, &chosen);
                 }
             }
@@ -719,7 +768,9 @@ async fn pick_best_node(
             let _permit = sem2.acquire().await;
             let node = NodeInfo::from_node_uri(&node_uri);
             // 与 testNode 同路径: 取默认出站的 Mirage 池, 计一次 get() 的往返。
-            let rtt = match Engine::new(&node) {
+            // [CORE-04] 用 new_for_probe: 测速不得重置运行中会话的 monitor/DNS 缓存,
+            // 也不得覆写全局 udp_mux。
+            let rtt = match Engine::new_for_probe(&node) {
                 Ok(engine) => {
                     let r = async {
                         let outbound = engine.outbounds.get(engine.default_tag())?.clone();
@@ -766,7 +817,21 @@ fn switch_engine_to(stack: &Arc<TunStack>, uri: &str) -> Result<(), String> {
     // 在 runtime 内再起 runtime 会 panic, 且该 panic 发生在 spawn 的任务里,
     // jni_boundary! 捕获不到, 表现为看门狗静默死亡。Engine::new 本身是同步的,
     // 它只要求处于 runtime 上下文中, 而这里已经满足。
-    let new_engine = Engine::new(&node).map_err(|e| e.to_string())?;
+    // 无副作用构造新引擎: 避免旧会话的切换在校验前先重置新会话的监控/DNS/udp_mux。
+    let new_engine = Engine::build_for_swap(&node).map_err(|e| e.to_string())?;
+    // [JNI-02] 串行锁 + 会话存活复查: 仅当 RUNTIME 当前栈仍是本看门狗持有的同一个
+    // Arc 时才应用会话激活并热切换; swap_engine 成功后才更新 CURRENT_NODE_URI。
+    let _swap_guard = ENGINE_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stack_still_current = RUNTIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| Arc::ptr_eq(&s.stack, stack));
+    if !stack_still_current {
+        new_engine.shutdown();
+        return Err("runtime stack 已被替换 (会话已停止/重启), 放弃热切换".to_string());
+    }
+    Engine::apply_session_activation(&node);
     stack.swap_engine(new_engine);
     *CURRENT_NODE_URI.lock().unwrap_or_else(|e| e.into_inner()) = Some(uri.to_string());
     Ok(())
@@ -779,6 +844,9 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_stop(
     _class: JClass,
 ) {
     jni_boundary!((), {
+        // [JNI-03] stop 即会话终结: 递增代次使任何在跑的 failover 看门狗立即失效
+        // (它会在下一个复查点退出), 防旧看门狗对新会话做热切换/重启请求。
+        WATCHDOG_GEN.fetch_add(1, Ordering::SeqCst);
         let state = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(state) = state {
             state.stack.engine().reset_dns_and_fake_ip();
@@ -954,7 +1022,9 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_setNode(
         };
         let mut node = mirage_core::engine::NodeInfo::from_node_uri(&node_uri);
         node.pool_size = CURRENT_POOL_SIZE.load(Ordering::Relaxed);
-        *CURRENT_NODE_URI.lock().unwrap_or_else(|e| e.into_inner()) = Some(uri_str);
+        // [JNI-02] 此处**不**更新 CURRENT_NODE_URI: 引擎重建失败时绝不能污染当前
+        // 节点指针 (选路/故障切换候选过滤依赖它)。仅在 swap_engine 成功后才更新,
+        // 且与 switch_engine_to 在 ENGINE_SWAP_LOCK 下串行。
 
         // 修复 M4: 在锁内仅获取 Arc 引用并立即释放全局 RUNTIME 锁，
         // 避免在持有全局锁期间执行长时间的 block_on(Engine::new) 导致 UI 进程 getStats/isHealthy 被阻塞
@@ -966,13 +1036,31 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_setNode(
             (state.rt.clone(), state.stack.clone())
         };
 
+        let node_for_build = node.clone();
         let result = rt.block_on(async move {
-            mirage_core::engine::Engine::new(&node).map_err(|e| e.to_string())
+            mirage_core::engine::Engine::build_for_swap(&node_for_build).map_err(|e| e.to_string())
         });
+        // [JNI-02] 串行锁: 与看门狗 switch_engine_to 互斥, 保证"激活 + 热切换 + URI 更新"原子。
+        let _swap_guard = ENGINE_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 会话已被停止/重启 (RUNTIME 栈不再是本调用捕获的那个): 销毁新引擎且不触发副作用/不更新 URI。
+        let stack_still_current = RUNTIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(&s.stack, &stack));
+        if !stack_still_current {
+            if let Ok(unused_engine) = result {
+                unused_engine.shutdown();
+            }
+            tracing::warn!("setNode: runtime stack 已被替换, 放弃热切换与 URI 更新");
+            return 0;
+        }
         match result {
             Ok(new_engine) => {
-                // 同步热替换引擎
+                // 确认会话存活后才应用会话级激活副作用并热替换引擎
+                mirage_core::engine::Engine::apply_session_activation(&node);
                 stack.swap_engine(new_engine);
+                *CURRENT_NODE_URI.lock().unwrap_or_else(|e| e.into_inner()) = Some(uri_str);
                 1
             }
             Err(e) => {
@@ -1061,7 +1149,9 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_testNode(
         };
         let timeout = std::time::Duration::from_millis(timeout_ms.max(1000) as u64);
         let result = rt.block_on(async move {
-            let engine = match mirage_core::engine::Engine::new(&node) {
+            // [CORE-04] 用 new_for_probe: 测活不得重置运行中会话的 monitor/DNS 缓存,
+            // 也不得覆写全局 udp_mux。
+            let engine = match mirage_core::engine::Engine::new_for_probe(&node) {
                 Ok(e) => e,
                 Err(_) => return -1i64,
             };
@@ -1409,9 +1499,18 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_loadGeoFiles(
             .map(|s| s.into())
             .unwrap_or_default();
 
-        let (site_count, ip_count) = mirage_core::geo::load_geo_files(&site_p, &ip_p);
+        let (site_count, ip_count, site_applied, ip_applied) =
+            mirage_core::geo::load_geo_files_checked(&site_p, &ip_p);
+        // [CORE-09] 两个路径均为空、或实际加载失败 (非空路径读取/解析失败且未加载任何新数据)
+        // 时返回 error; 旧数据保留不被清空, geosite_tags/geoip_codes 反映当前生效条目。
+        let any_requested = !site_p.trim().is_empty() || !ip_p.trim().is_empty();
+        let status = if any_requested && (site_applied || ip_applied) {
+            "ok"
+        } else {
+            "error"
+        };
         let result = serde_json::json!({
-            "status": "ok",
+            "status": status,
             "geosite_tags": site_count,
             "geoip_codes": ip_count,
             "geosite_path": site_p,

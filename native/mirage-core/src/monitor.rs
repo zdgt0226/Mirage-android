@@ -472,7 +472,12 @@ pub fn close_connection(id: u64) -> bool {
     let lock = ACTIVE_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = lock.as_ref() {
         if let Some(c) = map.get(&id) {
-            c.abort.notify_waiters();
+            // [TUN-07/CORE-08] 用 notify_one 而非 notify_waiters: 每个 conn_abort
+            // 只有单个 relay 等待者 (语义等价), 但 notify_one 在尚无 waiter 注册时
+            // (建连窗口内 relay 还未进入 select!) 会持久化 1 个 permit, relay 随后
+            // 进入等待时立即被取消, 彻底消除唤醒丢失; notify_waiters 无 waiter 时
+            // 信号直接丢弃, 会导致 relay 挂死到自身超时。
+            c.abort.notify_one();
             return true;
         }
     }
@@ -485,7 +490,9 @@ pub fn close_all_connections() -> usize {
     if let Some(map) = lock.as_ref() {
         let count = map.len();
         for c in map.values() {
-            c.abort.notify_waiters();
+            // [TUN-07/CORE-08] 同 close_connection: notify_one 持久化 permit,
+            // 消除建连窗口内的唤醒丢失 (每个 conn_abort 仅单个 relay 等待者)。
+            c.abort.notify_one();
         }
         count
     } else {
@@ -655,6 +662,56 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(found, "recent_logs_push 未在超时内经异步通道写入环形缓冲");
+    }
+
+    /// 回归 [TUN-07/CORE-08]: close_connection 必须在 relay 尚未进入 select!
+    /// 等待的建连窗口内也不丢唤醒 —— notify_one 在无 waiter 时持久化 1 个 permit,
+    /// 先关闭、随后才轮询 notified() 必须立即就绪 (旧 notify_waiters 无 waiter
+    /// 时信号直接丢弃, relay 会挂死到自身超时)。
+    #[tokio::test]
+    async fn close_connection_wakes_waiter_registered_after_close() {
+        let (cid, _up, _down, abort) =
+            record_conn_start("TCP", "example.com:443", "198.51.100.1", "Rule", "PROXY");
+
+        // 先关闭: 此刻 relay 任务还没注册任何 waiter (模拟建连窗口)。
+        assert!(close_connection(cid), "刚注册的连接应可被关闭");
+
+        // 随后才进入等待: 持久化的 permit 必须让 notified() 立即就绪, 不得挂死。
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(2), abort.notified()).await;
+        assert!(
+            result.is_ok(),
+            "close_connection 的唤醒信号不得在建连窗口丢失"
+        );
+
+        // 清理连接表残留, 避免影响其他测试的计数断言。
+        record_conn_close_with_duration(cid, 0, 0, "TestClosed", 0);
+    }
+
+    /// 回归 [TUN-07/CORE-08]: close_all_connections 同样对尚未注册 waiter 的
+    /// 连接持久化唤醒信号 (每条连接各自一个 permit, 互不串扰)。
+    #[tokio::test]
+    async fn close_all_connections_wakes_waiters_registered_after_close() {
+        let (cid1, _, _, abort1) =
+            record_conn_start("TCP", "example.com:443", "198.51.100.1", "Rule", "PROXY");
+        let (cid2, _, _, abort2) =
+            record_conn_start("UDP", "example.com:53", "198.51.100.2", "Rule", "PROXY");
+
+        // 在两条连接的 relay 都尚未进入等待前批量切断。
+        let count = close_all_connections();
+        assert!(count >= 2, "应包含刚注册的 2 条连接");
+
+        for abort in [abort1, abort2] {
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(2), abort.notified()).await;
+            assert!(
+                result.is_ok(),
+                "close_all_connections 的唤醒信号不得在建连窗口丢失"
+            );
+        }
+
+        record_conn_close_with_duration(cid1, 0, 0, "TestClosed", 0);
+        record_conn_close_with_duration(cid2, 0, 0, "TestClosed", 0);
     }
 
     /// 回归 [CORE-01]: `tunnel_conn_count()` 统计 `"PROXY"` (及历史 `"代理"`) 连接,

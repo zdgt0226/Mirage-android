@@ -526,8 +526,12 @@ object GeoManager {
 
     /**
      * 获取已加载的所有 tags (供 UI 自动补全使用)。
+     * 严禁在 UI 进程触发 MirageNative 静态初始化装载 .so: 未装载本进程内核时直接返回空列表。
      */
     fun getLoadedTags(): Pair<List<String>, List<String>> {
+        if (!NativeLoader.isLoaded()) {
+            return emptyList<String>() to emptyList()
+        }
         return runCatching {
             val json = MirageNative.getGeoTags()
             val obj = JSONObject(json)

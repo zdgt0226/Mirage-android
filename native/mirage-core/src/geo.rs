@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::Path;
 use std::sync::{OnceLock, RwLock};
 use tracing::{info, warn};
 
@@ -38,6 +37,9 @@ pub struct Ipv4Cidr {
 
 impl Ipv4Cidr {
     pub fn new(ip: Ipv4Addr, prefix: u8) -> Self {
+        // [CORE-02] 越界前缀钳制到 32: 防止 `32 - prefix` 在 debug 下溢出 panic、
+        // release 下回绕成 128.0.0.0/1 全网匹配。
+        let prefix = prefix.min(32);
         let net = u32::from(ip);
         let mask = if prefix == 0 {
             0
@@ -65,6 +67,8 @@ pub struct Ipv6Cidr {
 
 impl Ipv6Cidr {
     pub fn new(ip: std::net::Ipv6Addr, prefix: u8) -> Self {
+        // [CORE-02] 同 Ipv4Cidr: 越界前缀钳制到 128, 防止移位溢出。
+        let prefix = prefix.min(128);
         let net = u128::from(ip);
         let mask = if prefix == 0 {
             0
@@ -314,11 +318,13 @@ fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
 
 fn read_len_delim(buf: &[u8], pos: usize) -> Option<(&[u8], usize)> {
     let (len, pos) = read_varint(buf, pos)?;
-    let len = len as usize;
-    if pos + len > buf.len() {
+    // [CORE-03] 彻底消除 `pos + len` 整数溢出 panic: 先 try_from 再 checked_add。
+    let len = usize::try_from(len).ok()?;
+    let end = pos.checked_add(len)?;
+    if end > buf.len() {
         return None;
     }
-    Some((&buf[pos..pos + len], pos + len))
+    Some((&buf[pos..end], end))
 }
 
 // ── geosite.dat 解析 ─────────────────────────────────────────────────────────
@@ -358,13 +364,13 @@ fn parse_domain_msg(buf: &[u8]) -> Option<SiteDomain> {
                 pos = next_pos;
             }
             (_, 1) => {
-                if pos + 8 > buf.len() {
+                if buf.len().saturating_sub(pos) < 8 {
                     break;
                 }
                 pos += 8;
             }
             (_, 5) => {
-                if pos + 4 > buf.len() {
+                if buf.len().saturating_sub(pos) < 4 {
                     break;
                 }
                 pos += 4;
@@ -424,13 +430,13 @@ fn parse_geosite_entry(buf: &[u8]) -> Option<(String, Vec<SiteDomain>)> {
                 pos = next_pos;
             }
             (_, 1) => {
-                if pos + 8 > buf.len() {
+                if buf.len().saturating_sub(pos) < 8 {
                     break;
                 }
                 pos += 8;
             }
             (_, 5) => {
-                if pos + 4 > buf.len() {
+                if buf.len().saturating_sub(pos) < 4 {
                     break;
                 }
                 pos += 4;
@@ -476,12 +482,12 @@ pub fn parse_geosite_file(data: &[u8]) -> HashMap<String, Vec<SiteDomain>> {
             };
             pos = next_pos;
         } else if wire_type == 1 {
-            if pos + 8 > data.len() {
+            if data.len().saturating_sub(pos) < 8 {
                 break;
             }
             pos += 8;
         } else if wire_type == 5 {
-            if pos + 4 > data.len() {
+            if data.len().saturating_sub(pos) < 4 {
                 break;
             }
             pos += 4;
@@ -497,7 +503,9 @@ pub fn parse_geosite_file(data: &[u8]) -> HashMap<String, Vec<SiteDomain>> {
 fn parse_cidr_msg(buf: &[u8]) -> Option<IpCidr> {
     let mut pos = 0;
     let mut ip_bytes = Vec::new();
-    let mut prefix = 0u8;
+    // [CORE-03] 前缀以原始 u64 保存, 最后严格校验: 禁止 `(v as u8).min(128)` 截断
+    // (256 as u8 == 0 会把损坏记录变成 /0 匹配全网)。
+    let mut prefix: Option<u64> = None;
 
     while pos < buf.len() {
         let (tag, next_pos) = read_varint(buf, pos)?;
@@ -513,7 +521,7 @@ fn parse_cidr_msg(buf: &[u8]) -> Option<IpCidr> {
             }
             (2, 0) => {
                 let (v, next_pos) = read_varint(buf, pos)?;
-                prefix = (v as u8).min(128);
+                prefix = Some(v);
                 pos = next_pos;
             }
             (_, 0) => {
@@ -525,13 +533,13 @@ fn parse_cidr_msg(buf: &[u8]) -> Option<IpCidr> {
                 pos = next_pos;
             }
             (_, 1) => {
-                if pos + 8 > buf.len() {
+                if buf.len().saturating_sub(pos) < 8 {
                     break;
                 }
                 pos += 8;
             }
             (_, 5) => {
-                if pos + 4 > buf.len() {
+                if buf.len().saturating_sub(pos) < 4 {
                     break;
                 }
                 pos += 4;
@@ -540,14 +548,23 @@ fn parse_cidr_msg(buf: &[u8]) -> Option<IpCidr> {
         }
     }
 
+    let prefix = prefix.unwrap_or(0);
     if ip_bytes.len() == 4 {
+        // 严格校验: IPv4 前缀超限 (如 /33) 的损坏记录直接丢弃, 绝不截断放大。
+        if prefix > 32 {
+            return None;
+        }
         let ip = Ipv4Addr::new(ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]);
-        Some(IpCidr::V4(Ipv4Cidr::new(ip, prefix.min(32))))
+        Some(IpCidr::V4(Ipv4Cidr::new(ip, prefix as u8)))
     } else if ip_bytes.len() == 16 {
+        // 严格校验: IPv6 前缀超限 (如 /129) 的损坏记录直接丢弃。
+        if prefix > 128 {
+            return None;
+        }
         let mut octets = [0u8; 16];
         octets.copy_from_slice(&ip_bytes[..16]);
         let ip = std::net::Ipv6Addr::from(octets);
-        Some(IpCidr::V6(Ipv6Cidr::new(ip, prefix.min(128))))
+        Some(IpCidr::V6(Ipv6Cidr::new(ip, prefix as u8)))
     } else {
         None
     }
@@ -590,13 +607,13 @@ fn parse_geoip_entry(buf: &[u8]) -> Option<(String, Vec<Ipv4Cidr>, Vec<Ipv6Cidr>
                 pos = next_pos;
             }
             (_, 1) => {
-                if pos + 8 > buf.len() {
+                if buf.len().saturating_sub(pos) < 8 {
                     break;
                 }
                 pos += 8;
             }
             (_, 5) => {
-                if pos + 4 > buf.len() {
+                if buf.len().saturating_sub(pos) < 4 {
                     break;
                 }
                 pos += 4;
@@ -653,12 +670,12 @@ pub fn parse_geoip_file(
             };
             pos = next_pos;
         } else if wire_type == 1 {
-            if pos + 8 > data.len() {
+            if data.len().saturating_sub(pos) < 8 {
                 break;
             }
             pos += 8;
         } else if wire_type == 5 {
-            if pos + 4 > data.len() {
+            if data.len().saturating_sub(pos) < 4 {
                 break;
             }
             pos += 4;
@@ -671,65 +688,110 @@ pub fn parse_geoip_file(
 
 // ── 公共加载与匹配接口 ───────────────────────────────────────────────────────
 
-/// 加载外部 Geo 文件 (geosite.dat 与 geoip.dat)
+/// 加载外部 Geo 文件 (geosite.dat 与 geoip.dat), 返回当前全局生效的
+/// `(geosite 条数, geoip 条数)`。
 pub fn load_geo_files(geosite_path: &str, geoip_path: &str) -> (usize, usize) {
-    let mut site_map = HashMap::new();
-    let mut ip_v4_map = HashMap::new();
-    let mut ip_v6_map = HashMap::new();
+    let (site_count, ip_count, _, _) = load_geo_files_checked(geosite_path, geoip_path);
+    (site_count, ip_count)
+}
 
-    if !geosite_path.is_empty() && Path::new(geosite_path).exists() {
+/// 加载外部 Geo 文件并返回分路径加载状态, 返回
+/// `(当前生效 geosite 条数, 当前生效 geoip 条数, geosite 是否替换成功, geoip 是否替换成功)`。
+///
+/// [CORE-09] 路径为空、文件不存在、读取或解析失败时, **保留 `g` 中已加载的旧数据不被清空**;
+/// 仅当路径非空、读取成功且解析出非空结果时才替换对应的 `g.sites` / `g.ip_v4 + g.ip_v6`。
+pub fn load_geo_files_checked(geosite_path: &str, geoip_path: &str) -> (usize, usize, bool, bool) {
+    // 先在锁外完成文件 I/O 与 protobuf/区间解析, 避免热加载期间长时间阻塞数据面路由读锁。
+    let parsed_sites: Option<HashMap<String, GeoSiteMatcher>> = if !geosite_path.is_empty() {
         match std::fs::read(geosite_path) {
             Ok(bytes) => {
-                site_map = parse_geosite_file(&bytes);
-                info!(
-                    "[GEO] 成功加载 geosite.dat ({} tags, 路径: {})",
-                    site_map.len(),
-                    geosite_path
-                );
+                let site_map = parse_geosite_file(&bytes);
+                if !site_map.is_empty() {
+                    let matchers: HashMap<String, GeoSiteMatcher> = site_map
+                        .into_iter()
+                        .map(|(tag, domains)| (tag, GeoSiteMatcher::new(domains)))
+                        .collect();
+                    info!(
+                        "[GEO] 成功加载 geosite.dat ({} tags, 路径: {})",
+                        matchers.len(),
+                        geosite_path
+                    );
+                    Some(matchers)
+                } else {
+                    warn!(
+                        "[GEO] geosite.dat 解析结果为空, 保留旧数据 (路径: {})",
+                        geosite_path
+                    );
+                    None
+                }
             }
-            Err(e) => warn!("[GEO] 读取 geosite.dat 失败 ({}): {}", geosite_path, e),
+            Err(e) => {
+                warn!("[GEO] 读取 geosite.dat 失败 ({}): {}", geosite_path, e);
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
 
-    if !geoip_path.is_empty() && Path::new(geoip_path).exists() {
+    let parsed_ips: Option<(
+        HashMap<String, GeoIpV4Matcher>,
+        HashMap<String, GeoIpV6Matcher>,
+    )> = if !geoip_path.is_empty() {
         match std::fs::read(geoip_path) {
             Ok(bytes) => {
                 let (v4_raw, v6_raw) = parse_geoip_file(&bytes);
-                ip_v4_map = v4_raw
-                    .into_iter()
-                    .map(|(code, cidrs)| (code, GeoIpV4Matcher::from_cidrs(cidrs)))
-                    .collect();
-                ip_v6_map = v6_raw
-                    .into_iter()
-                    .map(|(code, cidrs)| (code, GeoIpV6Matcher::from_cidrs(cidrs)))
-                    .collect();
-                info!(
-                    "[GEO] 成功加载 geoip.dat ({} IPv4 codes, {} IPv6 codes, 路径: {})",
-                    ip_v4_map.len(),
-                    ip_v6_map.len(),
-                    geoip_path
-                );
+                if !v4_raw.is_empty() || !v6_raw.is_empty() {
+                    let ip_v4: HashMap<String, GeoIpV4Matcher> = v4_raw
+                        .into_iter()
+                        .map(|(code, cidrs)| (code, GeoIpV4Matcher::from_cidrs(cidrs)))
+                        .collect();
+                    let ip_v6: HashMap<String, GeoIpV6Matcher> = v6_raw
+                        .into_iter()
+                        .map(|(code, cidrs)| (code, GeoIpV6Matcher::from_cidrs(cidrs)))
+                        .collect();
+                    info!(
+                        "[GEO] 成功加载 geoip.dat ({} IPv4 codes, {} IPv6 codes, 路径: {})",
+                        ip_v4.len(),
+                        ip_v6.len(),
+                        geoip_path
+                    );
+                    Some((ip_v4, ip_v6))
+                } else {
+                    warn!(
+                        "[GEO] geoip.dat 解析结果为空, 保留旧数据 (路径: {})",
+                        geoip_path
+                    );
+                    None
+                }
             }
-            Err(e) => warn!("[GEO] 读取 geoip.dat 失败 ({}): {}", geoip_path, e),
+            Err(e) => {
+                warn!("[GEO] 读取 geoip.dat 失败 ({}): {}", geoip_path, e);
+                None
+            }
         }
-    }
-
-    let site_count = site_map.len();
-    let ip_count = ip_v4_map.len() + ip_v6_map.len();
-
-    let indexed_sites: HashMap<String, GeoSiteMatcher> = site_map
-        .into_iter()
-        .map(|(tag, domains)| (tag, GeoSiteMatcher::new(domains)))
-        .collect();
+    } else {
+        None
+    };
 
     let mut g = global_geo().write().unwrap_or_else(|e| e.into_inner());
-    g.sites = indexed_sites;
-    g.ip_v4 = ip_v4_map;
-    g.ip_v6 = ip_v6_map;
-    g.geosite_path = geosite_path.to_string();
-    g.geoip_path = geoip_path.to_string();
+    let mut site_applied = false;
+    let mut ip_applied = false;
+    if let Some(sites) = parsed_sites {
+        g.sites = sites;
+        g.geosite_path = geosite_path.to_string();
+        site_applied = true;
+    }
+    if let Some((ip_v4, ip_v6)) = parsed_ips {
+        g.ip_v4 = ip_v4;
+        g.ip_v6 = ip_v6;
+        g.geoip_path = geoip_path.to_string();
+        ip_applied = true;
+    }
 
-    (site_count, ip_count)
+    let site_count = g.sites.len();
+    let ip_count = g.ip_v4.len() + g.ip_v6.len();
+    (site_count, ip_count, site_applied, ip_applied)
 }
 
 /// 匹配域名是否命中指定 geosite tag
@@ -940,5 +1002,115 @@ mod tests {
             e.contains("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()),
             "/128 上界必须命中"
         );
+    }
+
+    /// [CORE-03] 畸形 varint 长度 (u64::MAX) 必须返回 None, 不得因 `pos + len` 整数溢出 panic。
+    #[test]
+    fn read_len_delim_rejects_huge_length() {
+        // 9 个继续位字节 + 1 个终止字节 = u64::MAX 的 varint 编码
+        let mut buf = vec![0xFFu8; 9];
+        buf.push(0x01);
+        assert!(read_len_delim(&buf, 0).is_none());
+        // 正常长度仍可用
+        let ok = [0x02u8, b'h', b'i'];
+        let (data, next) = read_len_delim(&ok, 0).unwrap();
+        assert_eq!(data, b"hi");
+        assert_eq!(next, 3);
+    }
+
+    /// [CORE-02] 越界前缀钳制到 32/128: 不溢出 panic, 也不放大成全网匹配。
+    #[test]
+    fn cidr_new_clamps_out_of_range_prefix() {
+        let c = Ipv4Cidr::new("203.0.113.7".parse().unwrap(), 200);
+        assert_eq!(c.prefix, 32);
+        assert!(c.contains("203.0.113.7".parse().unwrap()));
+        assert!(
+            !c.contains("203.0.113.8".parse().unwrap()),
+            "钳制后不得放大成全网匹配"
+        );
+
+        let c6 = Ipv6Cidr::new("2001:db8::1".parse().unwrap(), 200);
+        assert_eq!(c6.prefix, 128);
+        assert!(c6.contains("2001:db8::1".parse().unwrap()));
+        assert!(!c6.contains("2001:db8::2".parse().unwrap()));
+    }
+
+    /// [CORE-03] 损坏前缀 (IPv4 /33、IPv6 /129、varint 256) 必须丢弃记录 (返回 None),
+    /// 绝不得被 `(v as u8).min(128)` 截断成 /0 匹配全网。
+    #[test]
+    fn parse_cidr_msg_rejects_corrupt_prefix() {
+        let v4_bytes: [u8; 4] = [203, 0, 113, 7]; // 203.0.113.7 (RFC 5737)
+        let build = |ip_len: u8, ip: &[u8], prefix: &[u8]| -> Vec<u8> {
+            let mut buf = vec![0x0A, ip_len]; // field 1 (ip), LEN
+            buf.extend_from_slice(ip);
+            buf.push(0x10); // field 2, varint
+            buf.extend_from_slice(prefix);
+            buf
+        };
+
+        // IPv4 prefix = 256 (varint 0x80 0x02): 旧逻辑会截断成 /0 匹配全网
+        assert!(parse_cidr_msg(&build(4, &v4_bytes, &[0x80, 0x02])).is_none());
+        // IPv4 prefix = 33: 超限丢弃
+        assert!(parse_cidr_msg(&build(4, &v4_bytes, &[0x21])).is_none());
+        // IPv4 prefix = 24: 合法
+        let ok = parse_cidr_msg(&build(4, &v4_bytes, &[0x18])).unwrap();
+        assert!(matches!(ok, IpCidr::V4(ref c) if c.prefix == 24));
+
+        // IPv6 prefix = 129 (varint 0x81 0x01): 超限丢弃
+        let mut v6 = [0u8; 16];
+        v6[..4].copy_from_slice(&[0x20, 0x01, 0x0D, 0xB8]); // 2001:db8::
+        assert!(parse_cidr_msg(&build(16, &v6, &[0x81, 0x01])).is_none());
+        // IPv6 prefix = 128 (varint 0x80 0x01): 合法
+        let ok6 = parse_cidr_msg(&build(16, &v6, &[0x80, 0x01])).unwrap();
+        assert!(matches!(ok6, IpCidr::V6(ref c) if c.prefix == 128));
+    }
+
+    /// [CORE-09] 空路径 / 不存在路径 / 读取失败不得清空先前已加载的 Geo 数据;
+    /// 仅非空路径且解析出非空结果时才替换。
+    #[test]
+    fn load_geo_files_preserves_data_on_failure() {
+        let dir = std::env::temp_dir().join("mirage_geo_p1a_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let geosite_path = dir.join("geosite_p1a_test.dat");
+
+        // 最小 geosite.dat: GeoSiteList { site: GeoSite { country_code = "P1ATEST",
+        //   domain: Domain { type = 2 (SUFFIX), value = "p1atest.example" } } }
+        let mut domain_msg = vec![0x08u8, 0x02, 0x12, 0x0F]; // type=2 (SUFFIX), len 15
+        domain_msg.extend_from_slice(b"p1atest.example");
+        let mut entry = vec![0x0Au8, 0x07]; // field 1 (LEN), len 7
+        entry.extend_from_slice(b"P1ATEST");
+        entry.push(0x12); // field 2 (domain), LEN
+        entry.push(domain_msg.len() as u8);
+        entry.extend_from_slice(&domain_msg);
+        let mut file = vec![0x0Au8, entry.len() as u8]; // 外层 field 1 (LEN)
+        file.extend_from_slice(&entry);
+        std::fs::write(&geosite_path, &file).unwrap();
+
+        // 1. 正常加载
+        let (sites_before, _, site_applied, ip_applied) =
+            load_geo_files_checked(geosite_path.to_str().unwrap(), "");
+        assert_eq!(sites_before, 1);
+        assert!(site_applied && !ip_applied);
+        assert!(match_geosite_tag("P1ATEST", "sub.p1atest.example"));
+
+        // 2. 空路径: 保留旧数据
+        let (sites_after, _, site_applied, ip_applied) = load_geo_files_checked("", "");
+        assert_eq!(sites_after, 1, "空路径不得清空已加载数据");
+        assert!(!site_applied && !ip_applied);
+        assert!(match_geosite_tag("P1ATEST", "x.p1atest.example"));
+
+        // 3. 不存在路径: 保留旧数据
+        let (sites_after2, _, site_applied, ip_applied) =
+            load_geo_files_checked(&dir.join("nonexistent_p1a.dat").to_string_lossy(), "");
+        assert_eq!(sites_after2, 1, "不存在路径不得清空已加载数据");
+        assert!(!site_applied && !ip_applied);
+        assert!(match_geosite_tag("P1ATEST", "x.p1atest.example"));
+
+        // 4. load_geo_files 旧签名行为一致
+        let (sites_after3, _) = load_geo_files("", "");
+        assert_eq!(sites_after3, 1);
+
+        let _ = std::fs::remove_file(&geosite_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

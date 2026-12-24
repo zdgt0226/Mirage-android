@@ -178,7 +178,19 @@ class VpnRepository(private val context: Context) {
 
         override fun onNodeChanged(index: Int, uri: String?) {
             scope.launch {
-                nodeRepo.setSelected(index)
+                // [ANDROID-08] 回流前按 URI 校验: 裸下标是 :core 侧清单的事件快照,
+                // 到达 UI 进程时用户可能已增删节点, 下标漂移会指向另一个节点。
+                // 带 URI 时以 URI 为准查真实下标; 查不到 (如用户刚删除该节点)
+                // 不覆写选中下标, 防止错选其他节点; 无 URI 时才退回按下标越界校验。
+                val nodes = nodeRepo.nodes.value
+                val matchedIdx = if (!uri.isNullOrBlank()) {
+                    nodes.indexOfFirst { it.uri == uri }.takeIf { it >= 0 }
+                } else {
+                    index.takeIf { it in nodes.indices }
+                }
+                if (matchedIdx != null) {
+                    nodeRepo.setSelected(matchedIdx)
+                }
                 val node = nodeRepo.getSelectedNode()
                 if (_vpnState.value is VpnState.Connected) {
                     _vpnState.value = VpnState.Connected(node)
