@@ -32,18 +32,44 @@ import java.util.zip.ZipOutputStream
  */
 object LogExporter {
 
-    // 匹配 mirage:// 完整节点 URI
-    private val MIRAGE_URI_REGEX = Regex("mirage://([^:@]+)@([^:/?#]+)(?::([0-9]+))?([^\\s\"']*)")
+    // 匹配 mirage:// 完整 URI token (至空白/引号/尖括号为止); 逐字段结构化解析由 redactMirageUri 完成。
+    // 旧正则无法处理密码含 : 或 @ 的合法 URI、IPv6 authority 与 #fragment, 已废弃。
+    private val MIRAGE_URI_TOKEN_REGEX = Regex("mirage://[^\\s\"'<>]+")
     // 匹配特定敏感字段 (带词边界)
     private val TOKEN_REGEX = Regex("\\b(?i)(password|token|bearer|key|secret)\\b\\s*[:=]\\s*['\"]?([^'\"\\s,]+)['\"]?")
     // 匹配日志中独立出现的 sni 参数
     private val SNI_PARAM_REGEX = Regex("(?i)sni=([^&\\s,\"']+)")
     // 匹配日志中独立出现的 server= 参数
     private val SERVER_PARAM_REGEX = Regex("(?i)server=([^&\\s,\"']+)")
+    // 纯十六进制+点+冒号形态 (判定 IPv6 字面量用), 避免把 example.com:443 这类 host:port 复合串误判成 IPv6
+    private val IPV6_LIKE_REGEX = Regex("[0-9a-fA-F:.]+")
+    // IPv4 CIDR (如 203.0.113.0/24)
+    private val IPV4_CIDR_REGEX = Regex("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}/\\d{1,3}$")
+    // 纯数字端口尾巴 (如 ":443")
+    private val PORT_TAIL_REGEX = Regex("^:[0-9]{1,5}$")
+    // mirage:// URI 内的敏感 query 键: sni 走主机掩码外, 其余整值掩码
+    private val SENSITIVE_QUERY_KEYS = setOf("password", "token", "secret", "key", "auth", "psk")
+    // fail-closed 占位: 解析失败绝不回吐原文 (原文含访问域名/凭据/节点名)
+    private const val REDACTED_URI_PLACEHOLDER = "mirage://<redacted>"
+    private const val RULE_HITS_REDACTION_FAILED = """[{"error":"redaction_failed"}]"""
+    private const val CONNECTIONS_REDACTION_FAILED = """[{"error":"redaction_failed"}]"""
 
-    /** 对域名或主机进行部分掩码 (如 google.com -> g*****.com) */
+    /**
+     * 对域名或主机进行部分掩码 (如 google.com -> g*****.com)。
+     * 支持 IPv4、域名与 IPv6 字面量 (含/不含外层方括号):
+     * IPv6 只保留首段、其余替换为 `:****`, 杜绝泄露地址后半段。
+     */
     fun maskHost(host: String): String {
         if (host.isBlank()) return host
+        val bracketed = host.startsWith("[") && host.endsWith("]")
+        val bare = if (bracketed) host.removePrefix("[").removeSuffix("]") else host
+        // IPv6 字面量: 须为纯十六进制+冒号形态且至少两个冒号,
+        // 避免把 host:port 复合串 (仅一个冒号) 误判成 IPv6 而把整个域名当「首段」放行
+        if (bare.contains(':') && bare.count { it == ':' } >= 2 && IPV6_LIKE_REGEX.matches(bare)) {
+            val first = bare.substringBefore(":")
+            val masked = (if (first.isNotEmpty()) first else "***") + ":****"
+            return if (bracketed) "[$masked]" else masked
+        }
         // 如果是 IPv4 地址
         if (host.matches(Regex("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$"))) {
             val parts = host.split(".")
@@ -63,29 +89,51 @@ object LogExporter {
         return if (host.length > 2) host.first() + "***" + host.last() else "***"
     }
 
-    /** 对 target 字符串 (如 domain.com:443) 进行脱敏 */
+    /**
+     * 对 target 字符串 (如 domain.com:443) 进行脱敏。
+     * 覆盖内核侧产生的三种形态:
+     * 1. 方括号 IPv6: `[2001:db8::1]:443` -> `[2001:****]:443`, `[2001:db8::1]` -> `[2001:****]`;
+     * 2. Rust `format!("{}:{}", ip, port)` 拼出的裸 IPv6+端口 (多个冒号、尾段为数字端口):
+     *    `2001:db8::1:443` -> `2001:****:443`; 无端口的裸 IPv6 走 [maskHost] -> `2001:****`;
+     * 3. 常规 `host:port` (单个冒号) 与裸 host 保持原行为。
+     */
     fun maskTarget(target: String): String {
         if (target.isBlank()) return target
-        val parts = target.split(":")
-        val host = parts[0]
-        val port = if (parts.size > 1) ":${parts[1]}" else ""
-        return maskHost(host) + port
+        // 方括号 IPv6 字面量: [addr] 或 [addr]:port
+        if (target.startsWith("[")) {
+            val close = target.indexOf("]")
+            if (close > 0) {
+                val hostPart = target.substring(0, close + 1)
+                val tail = target.substring(close + 1)
+                // 仅当尾巴是合法纯数字端口时保留其结构, 否则连同残段一起丢弃 (fail-safe)
+                return maskHost(hostPart) + if (PORT_TAIL_REGEX.matches(tail)) tail else ""
+            }
+            // 方括号畸形 (无闭括号): 落入下方通用分支, 绝不原样回吐
+        }
+        val colonCount = target.count { it == ':' }
+        if (colonCount == 0) return maskHost(target)
+        if (colonCount == 1) {
+            val idx = target.indexOf(":")
+            return maskHost(target.substring(0, idx)) + target.substring(idx)
+        }
+        // 多个冒号: 裸 IPv6, 或 Rust format!("{}:{}", ip, port) 拼出的裸 IPv6+端口 (无括号)。
+        // 冒号数 >= 4 且尾段为 1..65535 数字端口时才拆出端口; 否则整体按裸 IPv6 字面量走
+        // [maskHost] (如 2001:db8::1 -> 2001:****)。IPv6 与端口的拼接本身存在歧义
+        // (内核无括号格式所致), 但两种解释下输出都只暴露首段, 不泄露后半地址。
+        val lastColon = target.lastIndexOf(":")
+        val lastSeg = target.substring(lastColon + 1)
+        val port = lastSeg.toIntOrNull()
+        if (colonCount >= 4 && port != null && port in 1..65535) {
+            return maskHost(target.substring(0, lastColon)) + ":" + port
+        }
+        return maskHost(target)
     }
 
     /** 对日志内容进行全方位隐私脱敏处理 (密码、服务器 IP、SNI、Token 自动掩码)。 */
     fun sanitize(raw: String): String {
-        // 1. 脱敏完整 mirage:// URI
-        var s = MIRAGE_URI_REGEX.replace(raw) { match ->
-            val host = match.groupValues[2]
-            val port = match.groupValues[3]
-            val query = match.groupValues[4]
-
-            val maskedHost = maskHost(host)
-            val maskedPort = if (port.isNotEmpty()) ":***" else ""
-            val maskedQuery = SNI_PARAM_REGEX.replace(query) { m ->
-                "sni=" + maskHost(m.groupValues[1])
-            }
-            "mirage://***@$maskedHost$maskedPort$maskedQuery"
+        // 1. 脱敏完整 mirage:// URI (结构化解析: 凭据/authority/端口/SNI/fragment 全链路 fail-closed)
+        var s = MIRAGE_URI_TOKEN_REGEX.replace(raw) { match ->
+            redactMirageUri(match.value)
         }
 
         // 2. 脱敏独立 server=
@@ -107,8 +155,71 @@ object LogExporter {
         return s
     }
 
-    /** 脱敏活跃连接 JSON 快照中的访问目标 */
-    private fun sanitizeConnectionsJson(jsonStr: String): String {
+    /**
+     * 结构化脱敏单个 mirage:// URI token。
+     *
+     * 与旧正则的粗糙整串替换不同, 这里逐字段解析:
+     * - 先剥 `#fragment` (锚点可含节点名或口令, 绝不进日志);
+     * - 按**最后一个** `@` 拆分凭据与 hostPortQueryFrag (兼容密码中含字面 `:` 或 `@` 的合法 URI);
+     * - authority 主机走 [maskHost], 端口掩码为 `:***`;
+     * - query 中 `sni=` 走 [maskHost], 常见敏感 query 键整值掩码。
+     *
+     * 解析不出合法 host 时 **fail-closed** 返回 `mirage://<redacted>`, 绝不把原文留进日志。
+     */
+    private fun redactMirageUri(token: String): String {
+        // 剥离 fragment: 防 #SecretTag 泄露节点名或密码
+        val body = token.substringBefore("#")
+        // 按最后一个 @ 拆分: 密码可含字面 : 或 @, 最后一个 @ 之后必为 host:port[?query]
+        val atIdx = body.lastIndexOf("@")
+        val rest = if (atIdx >= 0) body.substring(atIdx + 1) else body.removePrefix("mirage://")
+        val qIdx = rest.indexOf("?")
+        val authority = if (qIdx >= 0) rest.substring(0, qIdx) else rest
+        val query = if (qIdx >= 0) rest.substring(qIdx + 1) else ""
+
+        val maskedAuthority = maskUriAuthority(authority) ?: return REDACTED_URI_PLACEHOLDER
+        val maskedQuery = if (query.isEmpty()) "" else "?" + query.split("&").joinToString("&") { pair ->
+            val eq = pair.indexOf("=")
+            if (eq <= 0) {
+                pair
+            } else {
+                val key = pair.substring(0, eq)
+                val value = pair.substring(eq + 1)
+                when {
+                    key.equals("sni", ignoreCase = true) -> "sni=" + maskHost(value)
+                    SENSITIVE_QUERY_KEYS.any { key.equals(it, ignoreCase = true) } -> "$key=********"
+                    else -> pair
+                }
+            }
+        }
+        val credPart = if (atIdx >= 0) "***@" else ""
+        return "mirage://$credPart$maskedAuthority$maskedQuery"
+    }
+
+    /** 解析并掩码 mirage:// URI 的 authority 段; 解析不出合法 host 时返回 null (调用方 fail-closed)。 */
+    private fun maskUriAuthority(authority: String): String? {
+        if (authority.isEmpty()) return null
+        // [IPv6]:port 或 [IPv6]
+        if (authority.startsWith("[")) {
+            val close = authority.indexOf("]")
+            if (close <= 1) return null
+            val host = authority.substring(0, close + 1)
+            val tail = authority.substring(close + 1)
+            if (tail.isNotEmpty() && !PORT_TAIL_REGEX.matches(tail)) return null
+            return maskHost(host) + if (tail.isEmpty()) "" else ":***"
+        }
+        // host:port 或裸 IPv6 (多冒号): 按最后一个冒号拆分, 与 Node 的解析口径一致
+        if (authority.contains(":")) {
+            val idx = authority.lastIndexOf(":")
+            val host = authority.substring(0, idx)
+            if (host.isEmpty()) return null
+            return maskHost(host) + ":***"
+        }
+        // 裸 host
+        return maskHost(authority)
+    }
+
+    /** 脱敏活跃连接 JSON 快照中的访问目标。解析失败 fail-closed, 绝不回吐原文。 */
+    internal fun sanitizeConnectionsJson(jsonStr: String): String {
         return runCatching {
             val array = JSONArray(jsonStr)
             for (i in 0 until array.length()) {
@@ -119,28 +230,74 @@ object LogExporter {
                 }
             }
             array.toString(2)
-        }.getOrDefault(jsonStr)
+        }.getOrDefault(CONNECTIONS_REDACTION_FAILED)
     }
 
-    /** 脱敏规则命中统计 JSON 中的目标 Pattern */
-    private fun sanitizeRuleHitsJson(jsonStr: String): String {
+    /**
+     * 脱敏规则命中统计 JSON 中的目标 pattern。
+     *
+     * 内核 `get_rule_hits()` 现行返回 **JSON 数组**:
+     * `[{"kind":"DOMAIN-SUFFIX","pattern":"example.com","action":"proxy","hits":N}, ...]`。
+     * 数组形态只掩码 `pattern` 字段 (域名/IPv4/IPv6/CIDR), 保留结构与其余字段;
+     * 兼容旧 `{"pattern": hits}` 对象形态 (对 key 做同样掩码)。
+     *
+     * **fail-closed**: 任何解析失败返回固定占位, 绝不回吐原文 ——
+     * 规则 pattern 含用户访问域名, 失败回原文等同泄露浏览历史。
+     */
+    internal fun sanitizeRuleHitsJson(jsonStr: String): String {
+        val trimmed = jsonStr.trim()
         return runCatching {
-            val obj = JSONObject(jsonStr)
-            val keys = obj.keys()
-            val newObj = JSONObject()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val hits = obj.getLong(k)
-                val maskedKey = if (k.contains(":")) {
-                    val parts = k.split(":", limit = 2)
-                    "${parts[0]}:${maskHost(parts[1])}"
-                } else {
-                    maskHost(k)
+            if (trimmed.startsWith("[")) {
+                val array = JSONArray(trimmed)
+                val out = JSONArray()
+                for (i in 0 until array.length()) {
+                    val obj = array.getJSONObject(i)
+                    val item = JSONObject()
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = obj.get(k)
+                        item.put(k, if (k == "pattern" && v is String) maskRulePattern(v) else v)
+                    }
+                    out.put(item)
                 }
-                newObj.put(maskedKey, hits)
+                out.toString(2)
+            } else {
+                // 旧对象形态兼容: key 即 pattern, value 为命中数
+                val obj = JSONObject(trimmed)
+                val out = JSONObject()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    out.put(maskRulePattern(k), obj.getLong(k))
+                }
+                out.toString(2)
             }
-            newObj.toString(2)
-        }.getOrDefault(jsonStr)
+        }.getOrDefault(RULE_HITS_REDACTION_FAILED)
+    }
+
+    /** 掩码单个规则 pattern: IPv4 CIDR 保留前两段与前缀长度, 其余走 [maskHost] (含 host:port 兼容)。 */
+    private fun maskRulePattern(pattern: String): String {
+        if (pattern.isBlank()) return pattern
+        // IPv4 CIDR: 203.0.113.0/24 -> 203.0.*.*/24
+        if (IPV4_CIDR_REGEX.matches(pattern)) {
+            val slash = pattern.indexOf('/')
+            val parts = pattern.substring(0, slash).split(".")
+            return "${parts[0]}.${parts[1]}.*.*/${pattern.substring(slash + 1)}"
+        }
+        // IPv6 CIDR: 剥掉前缀长度后走 maskHost 只留首段 (2001:db8::/32 -> 2001:****)
+        val v6Slash = pattern.indexOf('/')
+        if (v6Slash > 0 && pattern.substring(0, v6Slash).contains(':')) {
+            return maskHost(pattern.substring(0, v6Slash))
+        }
+        // host:port (仅一个冒号且尾段为纯数字): 只掩主机, 保留端口结构
+        if (pattern.count { it == ':' } == 1) {
+            val idx = pattern.indexOf(':')
+            if (idx > 0 && pattern.substring(idx + 1).toIntOrNull() != null) {
+                return maskHost(pattern.substring(0, idx)) + pattern.substring(idx)
+            }
+        }
+        return maskHost(pattern)
     }
 
     /** 默认日志文件名 (SAF 保存入口用)。 */

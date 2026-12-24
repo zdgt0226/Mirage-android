@@ -184,12 +184,10 @@ object GeoManager {
             return cachedTagsDetail!!
         }
         loadGeoFilesToNative(context)
-        val jsonStr = runCatching { MirageNative.getGeoTagsDetail() }.getOrDefault("")
-        val activeJson = if (jsonStr.isNotBlank() && jsonStr != "{}" && jsonStr.contains("geosite_tags")) {
-            jsonStr
-        } else {
-            CoreController.getGeoTagsDetail()
-        }
+        // 仅采信 :core 经 AIDL 返回的详情 JSON: 未绑定时 CoreController 返回空
+        // JSON。不得回退 MirageNative.getGeoTagsDetail() —— 本函数由 UI 进程的
+        // GeoAssetActivity 调用, 回退会触发 UI 进程 System.loadLibrary 装载 .so。
+        val activeJson = CoreController.getGeoTagsDetail()
         val res = runCatching {
             val root = org.json.JSONObject(activeJson)
             val geositeCount = root.optInt("geosite_count", 0)
@@ -494,10 +492,22 @@ object GeoManager {
         val sitePath = if (siteFile.exists() && siteFile.length() > 50 * 1024) siteFile.absolutePath else ""
         val ipPath = if (ipFile.exists() && ipFile.length() > 50 * 1024) ipFile.absolutePath else ""
 
-        runCatching { CoreController.loadGeoFiles(sitePath, ipPath) }
-        val res = runCatching {
-            MirageNative.loadGeoFiles(sitePath, ipPath)
-        }.getOrDefault("{\"status\":\"error\"}")
+        // 优先经 AIDL 由 :core 加载 (唯一允许装载 .so 的进程)。
+        // CoreController 返回 null 表示 :core 未绑定或 Binder 异常。
+        val coreJson = runCatching { CoreController.loadGeoFiles(sitePath, ipPath) }.getOrNull()
+        val res = if (!coreJson.isNullOrBlank()) {
+            coreJson
+        } else if (NativeLoader.isLoaded()) {
+            // 仅当本进程自身已装载内核 (即运行在 :core 进程内) 才直接走 JNI;
+            // UI 进程的 NativeLoader 永不装载, 不会进入此分支 ——
+            // [NEW-02] 禁止在 UI 进程无条件拉载内置 .so。
+            runCatching { MirageNative.loadGeoFiles(sitePath, ipPath) }
+                .getOrDefault("{\"status\":\"error\"}")
+        } else {
+            // UI 进程且未绑定 :core: 不在 UI 进程装载 .so, 返回错误状态,
+            // 统计计数保持本地既有值不变 (保守处理)。
+            "{\"status\":\"error\"}"
+        }
 
         runCatching {
             val obj = JSONObject(res)

@@ -28,7 +28,6 @@ import com.mirage.android.core.CoreController
 import com.mirage.android.core.CoreManager
 import com.mirage.android.core.LogExporter
 import com.mirage.android.core.LogStore
-import com.mirage.android.core.MirageNative
 import com.mirage.android.core.TunConfigStore
 import com.mirage.android.data.repository.DnsRepository
 import com.mirage.android.data.repository.NodeRepository
@@ -217,7 +216,10 @@ internal object SettingsActions {
 
     fun showVersion(activity: AppCompatActivity, onManageCore: () -> Unit) {
         val activeCore = CoreManager.getInstance(activity).getActiveCore()
-        val nativeVer = CoreController.getCoreVersion().ifBlank { runCatching { MirageNative.version() }.getOrDefault("") }
+        // [ANDROID-13] 运行时内核版本仅以 :core 进程的 AIDL 为真源; 未运行/未
+        // 加载时回退展示已配置内核的版本号。不得回退 MirageNative.version() ——
+        // 那会触发 UI 进程 System.loadLibrary("mirage_jni") 装载内核 .so。
+        val nativeVer = CoreController.getCoreVersion().ifBlank { activeCore.version }
 
         val dialog = BottomSheetDialog(activity)
         val composeView = ComposeView(activity).apply {

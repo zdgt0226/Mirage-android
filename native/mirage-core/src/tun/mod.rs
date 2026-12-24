@@ -275,14 +275,18 @@ impl TunStack {
         // 原始出站通道: write_raw 遇 EAGAIN 入队 (不 yield 不丢包), 泵侧 raw_rx 合批写回。
         let (raw_tx, raw_rx) = tokio::sync::mpsc::channel::<PooledBuf>(512);
 
+        // TunStack 与 UdpEngine 共享**同一个** ArcSwap 槽位 ([TUN-01]):
+        // swap_engine 热切换引擎时 UdpEngine 自动看到新引擎,
+        // 不再持有已 shutdown 的旧引擎继续向其派发流量。
+        let engine_slot = Arc::new(arc_swap::ArcSwap::from(Arc::clone(&engine)));
         let stack = Arc::new(Self {
             inner,
             start,
-            udp: Arc::new(crate::tun::udp::UdpEngine::new(Arc::clone(&engine))),
+            udp: Arc::new(crate::tun::udp::UdpEngine::new(Arc::clone(&engine_slot))),
             wake: Arc::new(Notify::new()),
             stopped: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(Notify::new()),
-            engine: Arc::new(arc_swap::ArcSwap::from(Arc::clone(&engine))),
+            engine: engine_slot,
             fd: std::sync::atomic::AtomicI32::new(fd),
             wake_pipe_write: std::sync::atomic::AtomicI32::new(wake_pipe_write),
             raw_tx,

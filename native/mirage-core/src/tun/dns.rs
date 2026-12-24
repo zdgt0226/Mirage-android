@@ -26,6 +26,11 @@ fn direct_cache() -> &'static StdMutex<DirectCacheMap> {
     C.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+/// [TUN-10] 直连缓存代次: `clear_direct_cache()` (清缓存/切网/VPN 重连) 时递增。
+/// 在途解析于入口记录当时代次, 写缓存前校验代次未变, 杜绝旧网络的解析结果
+/// 在清缓存之后被回写进新缓存。
+static DNS_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 国内直连 DNS 服务器地址 (默认 223.5.5.5)
 fn direct_dns_server() -> &'static StdMutex<std::net::Ipv4Addr> {
     static S: OnceLock<StdMutex<std::net::Ipv4Addr>> = OnceLock::new();
@@ -83,6 +88,10 @@ pub fn get_remote_dns() -> std::net::IpAddr {
 
 /// 清空直连 DNS 缓存、负缓存与 FlightMap (VPN 重连/断开时调用)
 pub fn clear_direct_cache() {
+    // [TUN-10] 先递增代次再清空缓存: 已读取旧代次的在途解析在锁内写回校验时
+    // 必然失败 (insert_direct_cache_inner / insert_negative_cache_inner),
+    // 杜绝「校验通过 → 缓存被清 → 旧条目仍被写入」的竞态窗口。
+    DNS_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let mut map = direct_cache().lock().unwrap_or_else(|e| e.into_inner());
     map.clear();
     let mut neg = negative_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -102,10 +111,29 @@ fn negative_cache() -> &'static StdMutex<HashMap<String, Instant>> {
     N.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-/// 写入负缓存 (带容量上限与过期淘汰, 防 OOM)
+/// 写入负缓存 (带容量上限与过期淘汰, 防 OOM)。
+/// 仅供测试使用: 生产写入路径必须走带代次校验的 [`insert_negative_cache_with_gen`]。
+#[cfg(test)]
 fn insert_negative_cache(domain: &str) {
+    insert_negative_cache_inner(domain, None);
+}
+
+/// [TUN-10] 带代次校验写负缓存: 若解析期间发生过 `clear_direct_cache()`
+/// (切网/重连, 代次已递增) 则放弃写入, 防止旧网络结果回写。
+fn insert_negative_cache_with_gen(domain: &str, req_gen: u64) {
+    insert_negative_cache_inner(domain, Some(req_gen));
+}
+
+fn insert_negative_cache_inner(domain: &str, req_gen: Option<u64>) {
     let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
     let mut map = negative_cache().lock().unwrap_or_else(|e| e.into_inner());
+    // [TUN-10] 锁内校验代次: 与 clear_direct_cache 的「先递增代次、再持锁清空」
+    // 互斥, 杜绝清缓存后旧条目被回写的竞态窗口。
+    if let Some(g) = req_gen {
+        if DNS_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) != g {
+            return;
+        }
+    }
     if map.len() >= NEGATIVE_CACHE_MAX {
         let now = Instant::now();
         map.retain(|_, at| now.duration_since(*at) < NEGATIVE_CACHE_TTL);
@@ -129,15 +157,44 @@ fn is_in_negative_cache(domain: &str) -> bool {
 
 const DIRECT_CACHE_MAX: usize = 4096;
 
-/// 安全写入直连 DNS 缓存 (带容量上限与过期淘汰, 防 OOM)
+/// 安全写入直连 DNS 缓存 (带容量上限与过期淘汰, 防 OOM)。
+/// 仅供测试使用: 生产写入路径必须走带代次校验的 [`insert_direct_cache_with_gen`]。
+#[cfg(test)]
 pub(crate) fn insert_direct_cache(domain: String, ip: std::net::Ipv4Addr, is_direct: bool) {
+    insert_direct_cache_inner(domain, ip, is_direct, None);
+}
+
+/// [TUN-10] 带代次校验写直连 DNS 缓存: 若解析期间发生过 `clear_direct_cache()`
+/// (切网/重连, 代次已递增) 则放弃写入, 防止旧网络结果回写。
+pub(crate) fn insert_direct_cache_with_gen(
+    domain: String,
+    ip: std::net::Ipv4Addr,
+    is_direct: bool,
+    req_gen: u64,
+) {
+    insert_direct_cache_inner(domain, ip, is_direct, Some(req_gen));
+}
+
+fn insert_direct_cache_inner(
+    domain: String,
+    ip: std::net::Ipv4Addr,
+    is_direct: bool,
+    req_gen: Option<u64>,
+) {
     let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
+    let mut map = direct_cache().lock().unwrap_or_else(|e| e.into_inner());
+    // [TUN-10] 锁内校验代次: 与 clear_direct_cache 的「先递增代次、再持锁清空」
+    // 互斥, 杜绝清缓存后旧条目被回写的竞态窗口。
+    if let Some(g) = req_gen {
+        if DNS_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) != g {
+            return;
+        }
+    }
     // 正缓存优先: 拿到真实 IP 后同步移除该域名的负缓存条目
     negative_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&domain_clean);
-    let mut map = direct_cache().lock().unwrap_or_else(|e| e.into_inner());
     if map.len() >= DIRECT_CACHE_MAX {
         let now = Instant::now();
         map.retain(|_, (_, _, at)| now.duration_since(*at) < CACHE_TTL);
@@ -151,11 +208,14 @@ pub(crate) fn insert_direct_cache(domain: String, ip: std::net::Ipv4Addr, is_dir
 }
 
 /// 读直连 DNS 缓存 (同步, 兜底用)。
+///
+/// ⚠️ 仅返回明确标记为直连 (is_direct == true) 的条目: 非直连条目 (境外公网 IP /
+/// 不可信地址) 绝不可被 `resolve_direct_target` 当作直连目标返回 (SSRF 防线)。
 pub fn direct_dns_lookup(domain: &str) -> Option<std::net::IpAddr> {
     let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
     let map = direct_cache().lock().unwrap_or_else(|e| e.into_inner());
-    let (ip, _, at) = map.get(&domain_clean)?;
-    if at.elapsed() < CACHE_TTL {
+    let (ip, is_direct, at) = map.get(&domain_clean)?;
+    if *is_direct && at.elapsed() < CACHE_TTL {
         Some(std::net::IpAddr::V4(*ip))
     } else {
         None
@@ -226,6 +286,43 @@ fn is_negative_dns_reply(buf: &[u8]) -> bool {
     let rcode = buf[3] & 0x0F;
     let ancount = u16::from_be_bytes([buf[6], buf[7]]);
     rcode == 3 || (rcode == 0 && ancount == 0)
+}
+
+/// [TUN-02] 上游 A 记录应答 IP 的核心裁决 (纯函数, 便于单测覆盖):
+/// - [`AnswerVerdict::Bogon`]: 私有/保留/Bogon 投毒应答 → 整包丢弃, 绝不缓存、绝不返回;
+/// - [`AnswerVerdict::Cn`]: 可信中国大陆公网 IP → 可作直连目标 (缓存 is_direct=true);
+/// - [`AnswerVerdict::NonCn`]: 境外公网 IP → 仅缓存为非直连 (is_direct=false), 绝不返回为直连 IP。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnswerVerdict {
+    Bogon,
+    Cn,
+    NonCn,
+}
+
+fn classify_upstream_answer(ip_addr: std::net::IpAddr) -> AnswerVerdict {
+    // 防投毒与防重绑定守卫: 公网递归 DNS 应答若为私有/保留/Bogon 地址
+    // (127.0.0.1, 10.x, 0.0.0.0, 240.x 等), 必定为 GFW 注入或广告拦截劫持,
+    // 绝不可作为直连证据。
+    if crate::direct::is_private_ip(ip_addr) {
+        return AnswerVerdict::Bogon;
+    }
+    if crate::direct::is_trustworthy_cn_answer(ip_addr) {
+        AnswerVerdict::Cn
+    } else {
+        AnswerVerdict::NonCn
+    }
+}
+
+/// [NEW-03] 校验上游应答的 Question 段是否与查询匹配: QNAME 等于被查询域名
+/// (忽略大小写与末尾 `.`) 且 QTYPE 等于期望值 (A=1)。复用 [`parse_query`]
+/// 的 question 段解析; 解析失败或不匹配一律返回 false (丢弃应答包),
+/// 防止同 txid 错名投毒包被当作有效应答。
+fn response_matches_question(buf: &[u8], domain: &str, expected_qtype: u16) -> bool {
+    let Some((qname, qtype, _question_len)) = parse_query(buf) else {
+        return false;
+    };
+    let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
+    qname == domain_clean && qtype == expected_qtype
 }
 
 /// 解析上游应答, 遍历并提取首个有效 A 记录 (完美支持 CNAME 链与压缩指针)。
@@ -303,10 +400,15 @@ where
     // 1. 优先查高速缓存
     {
         let map = direct_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((ip, _, at)) = map.get(&domain_clean) {
+        if let Some((ip, is_direct, at)) = map.get(&domain_clean) {
             if at.elapsed() < CACHE_TTL {
-                tracing::debug!("[TUN-DNS] 命中直连 DNS 缓存: {} → {}", domain_clean, ip);
-                return Some(*ip);
+                if *is_direct {
+                    tracing::debug!("[TUN-DNS] 命中直连 DNS 缓存: {} → {}", domain_clean, ip);
+                    return Some(*ip);
+                }
+                // 非直连条目 (境外公网 IP, 已确认非可信直连目标): 直接返回 None,
+                // 既绝不可当作直连 IP 返回, 也不再重打上游 UDP (防重询风暴)。
+                return None;
             }
         }
     }
@@ -354,6 +456,11 @@ where
 }
 
 async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
+    // [TUN-10] 入口记录缓存代次: 解析期间若发生 clear_direct_cache()
+    // (切网/VPN 重连), 代次递增, 写缓存前校验不通过将放弃回写,
+    // 防止旧网络的解析结果被写回新缓存。
+    let req_gen = DNS_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+
     // 限制同时进行的上游 DNS UDP Socket 并发总数不超过 256 个
     static DNS_UPSTREAM_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256);
     let _permit =
@@ -426,42 +533,76 @@ async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
                         && v >= 2
                         && u16::from_be_bytes([buf[0], buf[1]]) == id
                     {
+                        // [NEW-03] Question 名校验: 应答的 QNAME 必须与查询一致
+                        // (忽略大小写与末尾 `.`) 且 QTYPE 为 A (1),
+                        // 不匹配即视为同 txid 错名投毒包, 直接丢弃。
+                        if !response_matches_question(&buf[..v], domain, 1) {
+                            tracing::warn!(
+                                "[TUN-DNS] 上游应答 Question 名/类型与查询不符 (疑似同 txid 投毒), 丢弃: {} from {}",
+                                domain,
+                                from
+                            );
+                            continue;
+                        }
                         let qname_end = skip_dns_name(&buf[..v], 12).map(|end| end - 12);
                         if let Some(qlen) = qname_end {
                             if let Some(ip) = parse_a_answer(&buf[..v], qlen) {
                                 let direct_v4 = std::net::Ipv4Addr::from(ip);
                                 let ip_addr = std::net::IpAddr::V4(direct_v4);
-                                // 防投毒与防重绑定守卫: 公网递归 DNS 应答若为私有/保留/Bogon 地址 (如 240.0.0.0/4, 0.0.0.0, 127.0.0.0/8)，
-                                // 必定为 GFW 注入或广告拦截，绝不可作为直连证据！仅合法的国内公网 IP (is_cn_ip) 才能判定为直连。
-                                let is_bogon_or_private = crate::direct::is_private_ip(ip_addr);
-                                let is_cn = crate::direct::is_trustworthy_cn_answer(ip_addr);
-
-                                insert_direct_cache(domain.to_string(), direct_v4, is_cn);
-                                if is_cn {
-                                    tracing::debug!(
-                                        "[TUN-DNS] 上游直连解析成功 (4路竞速抢答): {} → {} (耗时: {}ms, 胜出上游: {})",
-                                        domain, direct_v4, start_time.elapsed().as_millis(), from
-                                    );
-                                } else if is_bogon_or_private {
-                                    tracing::warn!(
-                                        "[TUN-DNS] 上游解析出私有/保留/Bogon IP ({})，疑似污染拦截，标记为非直连: {}",
-                                        direct_v4, domain
-                                    );
-                                } else {
-                                    tracing::debug!(
-                                        "[TUN-DNS] 上游解析出非国内 IP ({})，标记为非直连: {}",
-                                        direct_v4,
-                                        domain
-                                    );
+                                // 防投毒与防重绑定守卫: 私有/保留/Bogon 应答仅记日志并
+                                // 丢弃本包 (继续等待其他合法上游应答), 绝不写入直连缓存、
+                                // 绝不作为直连 IP 返回 (SSRF 防线)。
+                                match classify_upstream_answer(ip_addr) {
+                                    AnswerVerdict::Bogon => {
+                                        tracing::warn!(
+                                            "[TUN-DNS] 上游解析出私有/保留/Bogon IP ({}) for {}, 疑似污染劫持, 丢弃该应答",
+                                            direct_v4,
+                                            domain
+                                        );
+                                        continue;
+                                    }
+                                    AnswerVerdict::Cn => {
+                                        // [TUN-10] 代次校验: 解析期间若已清缓存则放弃写入
+                                        insert_direct_cache_with_gen(
+                                            domain.to_string(),
+                                            direct_v4,
+                                            true,
+                                            req_gen,
+                                        );
+                                        tracing::debug!(
+                                            "[TUN-DNS] 上游直连解析成功 (4路竞速抢答): {} → {} (耗时: {}ms, 胜出上游: {})",
+                                            domain,
+                                            direct_v4,
+                                            start_time.elapsed().as_millis(),
+                                            from
+                                        );
+                                        return Some(direct_v4);
+                                    }
+                                    AnswerVerdict::NonCn => {
+                                        // 境外公网 IP: 仅缓存为非直连 (供 is_dynamic_direct_domain
+                                        // 识别), 绝不可作为可信直连 IP 返回; 上层平滑回退代理。
+                                        insert_direct_cache_with_gen(
+                                            domain.to_string(),
+                                            direct_v4,
+                                            false,
+                                            req_gen,
+                                        );
+                                        tracing::debug!(
+                                            "[TUN-DNS] 上游解析出非国内公网 IP ({})，标记为非直连: {}",
+                                            direct_v4,
+                                            domain
+                                        );
+                                        return None;
+                                    }
                                 }
-                                return Some(direct_v4);
                             }
                         }
                         // NXDOMAIN / NODATA 多数确认: 不再干等 350ms 重传与 1200ms 超时
                         if is_negative_dns_reply(&buf[..v]) && !neg_voters.contains(&from) {
                             neg_voters.push(from);
                             if neg_voters.len() >= neg_quorum {
-                                insert_negative_cache(domain);
+                                // [TUN-10] 代次校验: 解析期间若已清缓存则放弃写入
+                                insert_negative_cache_with_gen(domain, req_gen);
                                 tracing::debug!(
                                     "[TUN-DNS] 上游多数确认无 A 记录/NXDOMAIN ({}ms, {}/{}): {}",
                                     start_time.elapsed().as_millis(),
@@ -747,18 +888,52 @@ pub fn answer_dns_udp(engine: &Engine, payload: &[u8]) -> Option<Vec<u8>> {
     build_response(payload, &domain, qtype, a, question_len, 0)
 }
 
+/// [TUN-05] TCP DNS relay 并发连接上限: 防本地空闲 TCP:53 连接洪水耗尽内存与任务。
+const TCP_DNS_MAX_CONCURRENT: usize = 32;
+static TCP_DNS_SEM: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(TCP_DNS_MAX_CONCURRENT);
+
+/// [TUN-11] TCP DNS 连接空闲/读取超时: 本地 TCP:53 连接长时间无读取进展即关闭,
+/// 避免空闲连接永久占用 smoltcp socket 与 relay 任务。
+const TCP_DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 发送一帧 DNS 应答 (2B 长度前缀 + payload); 写失败返回 false。
+async fn write_framed_dns_response(stream: &mut TunTcpStream, resp: Vec<u8>) -> bool {
+    use tokio::io::AsyncWriteExt;
+    let mut framed = Vec::with_capacity(2 + resp.len());
+    framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+    framed.extend_from_slice(&resp);
+    stream.write_all(&framed).await.is_ok()
+}
+
 /// TCP DNS relay: 读 [2B len][query] → 回 [2B len][response] → 关闭。
 pub async fn relay_tcp_dns(stack: Arc<TunStack>, handle: SocketHandle) {
+    // [TUN-05] 并发门控: 超限时直接关闭返回, 防本地空闲 TCP:53 连接洪水耗尽内存
+    let _permit = match TCP_DNS_SEM.try_acquire() {
+        Ok(p) => p,
+        Err(_) => {
+            debug!(
+                "[TUN-DNS/TCP] 并发 relay 连接达到上限 ({}), 关闭本连接",
+                TCP_DNS_MAX_CONCURRENT
+            );
+            return;
+        }
+    };
     let stream = match TunTcpStream::from_catcher(stack.clone(), handle).await {
         Ok(s) => s,
         Err(_) => return,
     };
     let mut stream = stream;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
 
     loop {
         let mut len_buf = [0u8; 2];
-        if stream.read_exact(&mut len_buf).await.is_err() {
+        // [TUN-11] 读取超时: 空闲超时即退出循环, 避免本地空闲 TCP:53 连接永久占内存和任务
+        let len_ok = tokio::time::timeout(TCP_DNS_IDLE_TIMEOUT, stream.read_exact(&mut len_buf))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+        if !len_ok {
             break;
         }
         let qlen = u16::from_be_bytes(len_buf) as usize;
@@ -766,31 +941,54 @@ pub async fn relay_tcp_dns(stack: Arc<TunStack>, handle: SocketHandle) {
             break;
         }
         let mut query = vec![0u8; qlen];
-        if stream.read_exact(&mut query).await.is_err() {
+        let query_ok = tokio::time::timeout(TCP_DNS_IDLE_TIMEOUT, stream.read_exact(&mut query))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+        if !query_ok {
             break;
         }
-        // TCP DNS 也走分流 (国内→真实 IP)
+        // TCP DNS 也走分流: Block 裁决 → 上游真实解析 (仅可信 CN IP) → Fake-IP 兜底
         if let Some((domain, qtype, question_len)) = parse_query(&query) {
-            if qtype == 1 && crate::direct::should_direct(Some(&domain), None) {
+            let (decision, source, _matched_rule) =
+                crate::direct::route_decision_sourced(Some(&domain), None, Some(53), Some("tcp"));
+            if decision == crate::direct::RuleAction::Block {
+                // 与 UDP handle_dns_query 拦截策略一致: A 回 0.0.0.0, 非 A 回空应答
+                let a = if qtype == 1 { Some([0, 0, 0, 0]) } else { None };
+                let resp =
+                    build_response(&query, &domain, qtype, a, question_len, 0).unwrap_or_default();
+                if !write_framed_dns_response(&mut stream, resp).await {
+                    break;
+                }
+                continue;
+            }
+            if qtype == 1
+                && decision == crate::direct::RuleAction::Direct
+                && crate::tun::tcp::may_query_upstream(&domain, source)
+            {
                 if let Some(ip) = resolve_upstream(&domain).await {
-                    let resp =
-                        build_response(&query, &domain, qtype, Some(ip.octets()), question_len, 0)
-                            .unwrap_or_default();
-                    let mut framed = Vec::with_capacity(2 + resp.len());
-                    framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
-                    framed.extend_from_slice(&resp);
-                    if stream.write_all(&framed).await.is_err() {
-                        break;
+                    // 仅当解析结果为可信中国大陆公网 IP 时才把真实 IP 返回给客户端
+                    // (防投毒与境外泄露); 否则落入下方 Fake-IP 兜底。
+                    if crate::direct::is_trustworthy_cn_answer(std::net::IpAddr::V4(ip)) {
+                        let resp = build_response(
+                            &query,
+                            &domain,
+                            qtype,
+                            Some(ip.octets()),
+                            question_len,
+                            0,
+                        )
+                        .unwrap_or_default();
+                        if !write_framed_dns_response(&mut stream, resp).await {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
         }
         let resp = answer_dns_udp(&stack.engine(), &query).unwrap_or_default();
-        let mut framed = Vec::with_capacity(2 + resp.len());
-        framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&resp);
-        if stream.write_all(&framed).await.is_err() {
+        if !write_framed_dns_response(&mut stream, resp).await {
             break;
         }
     }
@@ -799,6 +997,7 @@ pub async fn relay_tcp_dns(stack: Arc<TunStack>, handle: SocketHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn dns_response_ttl_is_1s() {
@@ -937,10 +1136,8 @@ mod tests {
         let foreign_ip = std::net::Ipv4Addr::new(8, 8, 8, 8);
         insert_direct_cache("Foreign.Example.Org".to_string(), foreign_ip, false);
 
-        assert_eq!(
-            direct_dns_lookup("foreign.example.org"),
-            Some(std::net::IpAddr::V4(foreign_ip))
-        );
+        // [TUN-02] 非直连条目 (is_direct==false) 绝不会被 direct_dns_lookup 当作直连目标返回
+        assert_eq!(direct_dns_lookup("foreign.example.org"), None);
         assert_eq!(is_dynamic_direct_domain("foreign.example.org"), Some(false));
 
         // 3. 验证路由决策：正向命中 Direct，负向不短路回退至 Default Proxy
@@ -1160,6 +1357,146 @@ mod tests {
         .await;
         assert_eq!(result2, Some(std::net::Ipv4Addr::new(192, 0, 2, 1)));
         assert!(called2, "负缓存清空后必须正常调用 resolver 闭包");
+
+        clear_direct_cache();
+    }
+
+    /// [TUN-02] direct_dns_lookup 仅对 is_direct==true 条目返回 Some(ip);
+    /// 非直连条目绝不会被当作直连目标返回 (SSRF 防线)。
+    #[test]
+    fn direct_dns_lookup_requires_is_direct() {
+        let _guard = crate::direct::acquire_test_guard();
+        clear_direct_cache();
+
+        insert_direct_cache(
+            "direct-ok.example.com".to_string(),
+            Ipv4Addr::new(203, 0, 113, 10),
+            true,
+        );
+        insert_direct_cache(
+            "non-direct.example.com".to_string(),
+            Ipv4Addr::new(203, 0, 113, 11),
+            false,
+        );
+
+        assert_eq!(
+            direct_dns_lookup("direct-ok.example.com"),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
+        );
+        // 非直连条目: 绝不可被 resolve_direct_target 当作直连目标返回
+        assert_eq!(direct_dns_lookup("non-direct.example.com"), None);
+        // 但仍可供 is_dynamic_direct_domain 识别为非直连
+        assert_eq!(
+            is_dynamic_direct_domain("non-direct.example.com"),
+            Some(false)
+        );
+
+        clear_direct_cache();
+    }
+
+    /// [TUN-02] 上游 A 记录应答核心裁决 (纯函数): 私有/Bogon 投毒丢弃、
+    /// 国内公网 IP 标直连、境外公网 IP 标非直连。
+    #[test]
+    fn test_classify_upstream_answer_verdicts() {
+        // 私有/保留/Bogon 投毒应答: 整包丢弃 (绝不缓存、绝不返回)
+        for octets in [
+            [127, 0, 0, 1],    // Loopback
+            [10, 0, 0, 1],     // RFC 1918
+            [0, 0, 0, 0],      // "This network"
+            [240, 0, 0, 1],    // Reserved/Bogon
+            [192, 168, 1, 1],  // 私有局域网
+            [169, 254, 10, 1], // Link-local
+        ] {
+            let ip = IpAddr::V4(Ipv4Addr::from(octets));
+            assert_eq!(
+                classify_upstream_answer(ip),
+                AnswerVerdict::Bogon,
+                "{ip} 必须被判定为 Bogon 投毒并丢弃"
+            );
+        }
+        // 国内公网 IP: 可直连
+        assert_eq!(
+            classify_upstream_answer(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))),
+            AnswerVerdict::Cn
+        );
+        // 境外公网 IP / 文档保留地址: 非直连 (仅缓存 is_direct=false)
+        // RFC 5737 TEST-NET-1
+        assert_eq!(
+            classify_upstream_answer(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            AnswerVerdict::NonCn
+        );
+        assert_eq!(
+            classify_upstream_answer(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+            AnswerVerdict::NonCn
+        );
+    }
+
+    /// [NEW-03] 上游应答 Question 名校验: QNAME 必须与查询一致 (忽略大小写与
+    /// 末尾点), QTYPE 必须为 A; 错名/错类型/畸形包一律丢弃。
+    #[test]
+    fn test_response_matches_question() {
+        let query = build_a_query("example.com", 0x1234);
+        let qname_len = {
+            let mut p = 12usize;
+            while p < query.len() && query[p] != 0 {
+                p += 1 + query[p] as usize;
+            }
+            p + 1 - 12
+        };
+        // 正常 A 应答: QNAME 匹配 (含大小写/尾点变体) → 通过校验
+        let resp = build_response(&query, "example.com", 1, None, 12 + qname_len + 4, 0).unwrap();
+        assert!(response_matches_question(&resp, "example.com", 1));
+        assert!(response_matches_question(&resp, "EXAMPLE.COM.", 1));
+        // QNAME 不匹配: 同 txid 错名 → 投毒, 丢弃
+        assert!(!response_matches_question(&resp, "evil.example.org", 1));
+        // QTYPE 不匹配 (应答 question 段为 AAAA): 丢弃
+        let mut query_aaaa = query.clone();
+        let qtype_off = 12 + qname_len; // QTYPE 位置 (名字终结符之后)
+        query_aaaa[qtype_off..qtype_off + 2].copy_from_slice(&28u16.to_be_bytes());
+        let resp_aaaa =
+            build_response(&query_aaaa, "example.com", 1, None, 12 + qname_len + 4, 0).unwrap();
+        assert!(!response_matches_question(&resp_aaaa, "example.com", 1));
+        assert!(response_matches_question(&resp_aaaa, "example.com", 28));
+        // 畸形包 (长度不足): 丢弃
+        assert!(!response_matches_question(&resp[..11], "example.com", 1));
+    }
+
+    /// [TUN-10] 缓存代次: clear_direct_cache() 递增代次后, 旧代次的缓存写入
+    /// (正向/负向) 均被拒绝, 防止清缓存后在途解析回写旧网结果。
+    #[test]
+    fn test_cache_generation_rejects_stale_writes() {
+        use std::sync::atomic::Ordering;
+        let _guard = crate::direct::acquire_test_guard();
+        clear_direct_cache();
+
+        let stale_gen = DNS_CACHE_GEN.load(Ordering::Acquire);
+        clear_direct_cache(); // 递增代次 (模拟切网 / VPN 重连)
+        assert_ne!(DNS_CACHE_GEN.load(Ordering::Acquire), stale_gen);
+
+        // 旧代次正向写入: 拒绝
+        insert_direct_cache_with_gen(
+            "stale-positive.example.com".to_string(),
+            Ipv4Addr::new(203, 0, 113, 20),
+            true,
+            stale_gen,
+        );
+        assert!(direct_dns_lookup("stale-positive.example.com").is_none());
+
+        // 旧代次负向写入: 拒绝
+        insert_negative_cache_with_gen("stale-negative.example.com", stale_gen);
+        assert!(!is_in_negative_cache("stale-negative.example.com"));
+
+        // 当时代次写入: 正常生效
+        let cur_gen = DNS_CACHE_GEN.load(Ordering::Acquire);
+        insert_direct_cache_with_gen(
+            "fresh.example.com".to_string(),
+            Ipv4Addr::new(203, 0, 113, 21),
+            true,
+            cur_gen,
+        );
+        insert_negative_cache_with_gen("fresh-negative.example.com", cur_gen);
+        assert!(direct_dns_lookup("fresh.example.com").is_some());
+        assert!(is_in_negative_cache("fresh-negative.example.com"));
 
         clear_direct_cache();
     }

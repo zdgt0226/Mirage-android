@@ -321,19 +321,31 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_start(
         let class_for_protect = class_ref.clone();
         mirage_core::protect::set_protect_callback(Box::new(move |fd| {
             use jni::objects::JValue;
-            // 从 tokio worker 线程 attach JVM (Daemon 模式, 避免反复分配/销毁 Java Thread 对象)
+            // 从 tokio worker 线程 attach JVM (Daemon 模式, 避免反复分配/销毁 Java Thread 对象)。
+            // with_local_frame ([JNI-01]): 回调退出时确定性弹出全部局部引用,
+            // 不在复用的 daemon 线程上无限累积。
             let r = vm_for_protect
                 .attach_current_thread_as_daemon()
                 .and_then(|mut env| {
-                    // jni 0.21: call_static_method(class, name, sig, args)
-                    env.call_static_method(
-                        &class_for_protect,
-                        "protectFd",
-                        "(I)V",
-                        &[JValue::Int(fd)],
-                    )
+                    env.with_local_frame(16, |env| {
+                        // jni 0.21: call_static_method(class, name, sig, args)
+                        // 结果映射为 () 再出框: JValue 内的局部引用不得跨 local frame 逃逸。
+                        env.call_static_method(
+                            &class_for_protect,
+                            "protectFd",
+                            "(I)V",
+                            &[JValue::Int(fd)],
+                        )
+                        .map(|_| ())
+                    })
                 });
             if let Err(e) = r {
+                // [JNI-01]: 显式清理悬挂 Java 异常, 防后续同线程 JNI 调用触发 ART 崩溃。
+                if let Ok(env) = vm_for_protect.attach_current_thread_as_daemon() {
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                }
                 eprintln!("[mirage-jni] protect({fd}) 失败: {e}");
             }
         }));
@@ -344,37 +356,40 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_start(
             move |proto, src_ip, src_port, dst_ip, dst_port| {
                 use jni::objects::JValue;
                 let mut env = vm_for_attr.attach_current_thread_as_daemon().ok()?;
-                let src_ip_str = env.new_string(src_ip.to_string()).ok()?;
-                let dst_ip_str = env.new_string(dst_ip.to_string()).ok()?;
-                let res = env.call_static_method(
-                    &class_for_attr,
-                    "resolveConnectionOwner",
-                    "(ILjava/lang/String;ILjava/lang/String;I)Ljava/lang/String;",
-                    &[
-                        JValue::Int(proto as i32),
-                        JValue::Object(&src_ip_str),
-                        JValue::Int(src_port as i32),
-                        JValue::Object(&dst_ip_str),
-                        JValue::Int(dst_port as i32),
-                    ],
-                );
-                match res {
-                    Ok(val) => {
-                        let obj = val.l().ok()?;
+                // with_local_frame ([JNI-01]): 回调退出时确定性弹出全部局部引用,
+                // 不在复用的 daemon 线程上无限累积。
+                let res =
+                    env.with_local_frame(16, |env| -> Result<Option<String>, jni::errors::Error> {
+                        let src_ip_str = env.new_string(src_ip.to_string())?;
+                        let dst_ip_str = env.new_string(dst_ip.to_string())?;
+                        let val = env.call_static_method(
+                            &class_for_attr,
+                            "resolveConnectionOwner",
+                            "(ILjava/lang/String;ILjava/lang/String;I)Ljava/lang/String;",
+                            &[
+                                JValue::Int(proto as i32),
+                                JValue::Object(&src_ip_str),
+                                JValue::Int(src_port as i32),
+                                JValue::Object(&dst_ip_str),
+                                JValue::Int(dst_port as i32),
+                            ],
+                        )?;
+                        let obj = val.l()?;
                         if obj.is_null() {
-                            None
-                        } else {
-                            let jstr = JString::from(obj);
-                            let pkg: String = env.get_string(&jstr).ok()?.into();
-                            if pkg.is_empty() {
-                                None
-                            } else {
-                                Some(pkg)
-                            }
+                            return Ok(None);
                         }
-                    }
+                        let jstr = JString::from(obj);
+                        let pkg: String = env.get_string(&jstr)?.into();
+                        Ok(if pkg.is_empty() { None } else { Some(pkg) })
+                    });
+                match res {
+                    Ok(pkg) => pkg,
                     Err(e) => {
                         tracing::debug!("[mirage-jni] resolveConnectionOwner 失败: {e}");
+                        // [JNI-01]: 显式清理悬挂异常, 防后续同线程 JNI 调用触发 ART 崩溃。
+                        if env.exception_check().unwrap_or(false) {
+                            let _ = env.exception_clear();
+                        }
                         None
                     }
                 }
@@ -391,15 +406,27 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_start(
             let r = vm_for_failover
                 .attach_current_thread_as_daemon()
                 .and_then(|mut env| {
-                    let uri_str = env.new_string(node_uri)?;
-                    env.call_static_method(
-                        &class_for_failover,
-                        "onFailoverEvent",
-                        "(ILjava/lang/String;)V",
-                        &[JValue::Int(kind), JValue::Object(&uri_str)],
-                    )
+                    // with_local_frame ([JNI-01]): 回调退出时确定性弹出全部局部引用,
+                    // 不在复用的 daemon 线程上无限累积。
+                    env.with_local_frame(16, |env| {
+                        let uri_str = env.new_string(node_uri)?;
+                        // 结果映射为 () 再出框: JValue 内的局部引用不得跨 local frame 逃逸。
+                        env.call_static_method(
+                            &class_for_failover,
+                            "onFailoverEvent",
+                            "(ILjava/lang/String;)V",
+                            &[JValue::Int(kind), JValue::Object(&uri_str)],
+                        )
+                        .map(|_| ())
+                    })
                 });
             if let Err(e) = r {
+                // [JNI-01]: 显式清理悬挂 Java 异常, 防后续同线程 JNI 调用触发 ART 崩溃。
+                if let Ok(env) = vm_for_failover.attach_current_thread_as_daemon() {
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                }
                 eprintln!("[mirage-jni] onFailoverEvent({kind}) 失败: {e}");
             }
         }));

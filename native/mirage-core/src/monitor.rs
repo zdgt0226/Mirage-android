@@ -48,9 +48,20 @@ pub fn tunnel_stall_secs() -> Option<u64> {
 pub fn tunnel_conn_count() -> usize {
     let lock = ACTIVE_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
     match lock.as_ref() {
-        Some(map) => map.values().filter(|c| c.outbound.contains("代理")).count(),
+        Some(map) => map
+            .values()
+            .filter(|c| is_tunnel_outbound(&c.outbound))
+            .count(),
         None => 0,
     }
+}
+
+/// 出站标签是否属于隧道路径 (卡死检测只统计代理隧道)。
+/// 回归 [CORE-01]: 原 `contains("代理")` 永远匹配不到调用方写入的 `"PROXY"`,
+/// 卡死判定的「活跃隧道连接数」恒为 0; 改为精确匹配 `"PROXY"`,
+/// 同时保留对历史中文标签 `"代理"` 的兼容。
+fn is_tunnel_outbound(outbound: &str) -> bool {
+    outbound == "PROXY" || outbound.contains("代理")
 }
 
 // ── 流量采样 (实时速率) ────────────────────────────────────────────────────
@@ -258,7 +269,9 @@ pub fn get_diagnostic_snapshot_json() -> String {
         },
         "version": {
             "core_version": env!("CARGO_PKG_VERSION"),
-            "protocol_sync": crate::PROTOCOL_SYNC.lines().nth(2).unwrap_or("")
+            // 版本单一真源 ([CORE-10]): 不得解析 Markdown 固定行号
+            // (泄露构建路径且文案变更即出错)。
+            "protocol_sync": crate::UPSTREAM_PROTOCOL_VERSION
         }
     });
 
@@ -642,5 +655,78 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(found, "recent_logs_push 未在超时内经异步通道写入环形缓冲");
+    }
+
+    /// 回归 [CORE-01]: `tunnel_conn_count()` 统计 `"PROXY"` (及历史 `"代理"`) 连接,
+    /// 排除 `"DIRECT"` / `"BLOCK"`。
+    /// 测试全程持有连接表锁, 排除同进程其他测试并发写入的干扰 (确定性)。
+    #[test]
+    fn tunnel_conn_count_counts_proxy_only() {
+        let mut guard = ACTIVE_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        let count_tunnel = |m: &std::collections::HashMap<u64, LiveConnection>| {
+            m.values()
+                .filter(|c| is_tunnel_outbound(&c.outbound))
+                .count()
+        };
+        let before = count_tunnel(map);
+
+        // 直接写入连接表 (避免走会再次抢同一把锁的 record_conn_start)。
+        let mut ids = Vec::new();
+        for (i, outbound) in ["PROXY", "代理", "DIRECT", "BLOCK"].iter().enumerate() {
+            let id = u64::MAX - 1000 + i as u64;
+            ids.push(id);
+            map.insert(
+                id,
+                LiveConnection {
+                    id,
+                    protocol: "TCP".to_string(),
+                    target: "example.com:443".to_string(),
+                    outbound: (*outbound).to_string(),
+                    up_bytes: Arc::new(AtomicU64::new(0)),
+                    down_bytes: Arc::new(AtomicU64::new(0)),
+                    start_time: 0,
+                    abort: Arc::new(tokio::sync::Notify::new()),
+                    source_app: None,
+                },
+            );
+        }
+        assert_eq!(
+            count_tunnel(map),
+            before + 2,
+            "PROXY 与历史 '代理' 标签应计入, DIRECT / BLOCK 应排除"
+        );
+
+        for id in ids {
+            map.remove(&id);
+        }
+        assert_eq!(count_tunnel(map), before, "清理后计数应复原");
+    }
+
+    /// 回归 [CORE-01]: 出站标签谓词本身的行为 (精确匹配 "PROXY" + 兼容历史 "代理")。
+    #[test]
+    fn tunnel_outbound_predicate_behavior() {
+        assert!(is_tunnel_outbound("PROXY"));
+        assert!(is_tunnel_outbound("代理"));
+        assert!(!is_tunnel_outbound("DIRECT"));
+        assert!(!is_tunnel_outbound("BLOCK"));
+        assert!(!is_tunnel_outbound(""));
+    }
+
+    /// 回归 [CORE-10]: 诊断快照的 `protocol_sync` 必须来自版本单一真源
+    /// `UPSTREAM_PROTOCOL_VERSION`, 且不得泄露构建路径 (`/opt/`)。
+    #[test]
+    fn diagnostic_snapshot_protocol_sync_from_version_source() {
+        let json = get_diagnostic_snapshot_json();
+        let v: serde_json::Value = serde_json::from_str(&json).expect("诊断快照应为合法 JSON");
+        assert_eq!(
+            v["version"]["protocol_sync"].as_str(),
+            Some(crate::UPSTREAM_PROTOCOL_VERSION),
+            "protocol_sync 必须等于 UPSTREAM_PROTOCOL_VERSION"
+        );
+        assert!(
+            !json.contains("/opt/"),
+            "诊断快照不得泄露构建路径 (PROTOCOL_SYNC Markdown 解析已移除)"
+        );
     }
 }

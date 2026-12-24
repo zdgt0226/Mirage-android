@@ -804,8 +804,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// 2. 客户端请求到达时，直接从池中取出一个已经建好握手的 Tunnel。
 /// 3. 并发不足时弹性扩容，支持高并发无缝爆发。
 pub struct WarmPool {
-    queue: Arc<Mutex<VecDeque<Tunnel>>>, // 空闲可用的隧道队列
-    notify: Arc<Notify>,                 // 阻塞唤醒器（当没有连接时挂起请求）
+    /// 空闲可用的隧道队列。每项附带入队时的 `purge_gen` 代次:
+    /// `purge_idle()` 递增代次后, 即使 try_lock 因锁竞争失败, 下一次
+    /// `pop_valid_tunnel()` / `refill_or_take()` 也会立即丢弃旧代次隧道,
+    /// 不派发给业务 (修静默丢弃清理的问题, 见 [POOL-03])。
+    queue: Arc<Mutex<VecDeque<(u64, Tunnel)>>>,
+    /// 清理代次计数器: `purge_idle()` 无条件递增 (不论 try_lock 是否成功)。
+    purge_gen: Arc<AtomicU64>,
+    notify: Arc<Notify>, // 阻塞唤醒器（当没有连接时挂起请求）
     /// 需求唤醒器: get()/purge_idle() 发现池空时唤醒 builder 的退避等待 (需求驱动)
     demand_notify: Arc<Notify>,
     /// 快速停机唤醒器: shutdown() 时唤醒 builder 的退避/阶梯等待 (无需等退避期满)
@@ -891,6 +897,7 @@ impl WarmPool {
         let target_size = Arc::new(AtomicUsize::new(initial_size));
         let max_size = Arc::new(AtomicUsize::new(initial_size));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let purge_gen = Arc::new(AtomicU64::new(0));
 
         // 并发拨号上限: 至少 16 (图片秒开), 至多 32 (防 thundering herd)。
         // 平滑靠回流 + notify (见 refill_or_take), 而非压低并发 —— 太低的并发
@@ -909,6 +916,7 @@ impl WarmPool {
             max_size: max_size.clone(),
             cfg: cfg.clone(),
             shutdown: shutdown.clone(),
+            purge_gen: purge_gen.clone(),
             on_demand_sem: Arc::new(tokio::sync::Semaphore::new(on_demand_limit)),
         };
 
@@ -941,11 +949,11 @@ impl WarmPool {
                 let mut q = q_clone.lock().await;
                 let mut to_drop = Vec::new();
                 let mut alive = std::collections::VecDeque::with_capacity(q.len());
-                for tunnel in q.drain(..) {
+                for (gen, tunnel) in q.drain(..) {
                     if tunnel.created_at.elapsed().as_secs() > tunnel.max_age_sec {
                         to_drop.push(tunnel);
                     } else {
-                        alive.push_back(tunnel);
+                        alive.push_back((gen, tunnel));
                     }
                 }
                 *q = alive;
@@ -960,8 +968,8 @@ impl WarmPool {
                 let expiring_soon = q
                     .iter()
                     .filter(|t| {
-                        let elapsed = t.created_at.elapsed().as_secs();
-                        let remaining = t.max_age_sec.saturating_sub(elapsed);
+                        let elapsed = t.1.created_at.elapsed().as_secs();
+                        let remaining = t.1.max_age_sec.saturating_sub(elapsed);
                         remaining < EXPIRING_THRESHOLD_SEC
                     })
                     .count();
@@ -1019,6 +1027,7 @@ impl WarmPool {
         let demand_builder = demand_notify.clone();
         let builder_shutdown_builder = builder_shutdown_notify.clone();
         let task_done_builder = task_done_notify.clone();
+        let purge_gen_builder = Arc::clone(&purge_gen);
 
         tokio::spawn(async move {
             info!("WarmPool (Elastic) initialized. Capacity: {}", initial_size);
@@ -1164,6 +1173,7 @@ impl WarmPool {
                     let brutal_state_builder = brutal_state_builder.clone();
                     let shutdown_task = shutdown_builder.clone();
                     let task_done_task = task_done_builder.clone();
+                    let purge_gen_task = purge_gen_builder.clone();
 
                     in_flight_clone.fetch_add(1, Ordering::Relaxed);
 
@@ -1174,6 +1184,9 @@ impl WarmPool {
                             return;
                         }
                         let start = Instant::now();
+                        // 建连时刻的代次快照 ([POOL-03]): 跨越 purge_idle 代次
+                        // (含 try_lock 失败未清理) 的旧代次隧道在派发时被立即丢弃。
+                        let build_gen = purge_gen_task.load(Ordering::SeqCst);
                         match Self::connect_upstream(&cfg_task, &brutal_state_builder).await {
                             Ok(tunnel) => {
                                 let elapsed = start.elapsed().as_millis() as u64;
@@ -1192,7 +1205,7 @@ impl WarmPool {
                                     task_done_task.notify_waiters();
                                     return;
                                 }
-                                q_task.lock().await.push_back(tunnel);
+                                q_task.lock().await.push_back((build_gen, tunnel));
                                 n_task.notify_one();
                                 in_flight_task.fetch_sub(1, Ordering::SeqCst);
                                 task_done_task.notify_waiters();
@@ -1240,6 +1253,9 @@ impl WarmPool {
         if self.shutdown.swap(true, Ordering::SeqCst) {
             return;
         }
+        // 清理该池对应的 MuxSet 注册表项 ([NEW-01]): 防止已 shutdown 的池
+        // 继续经 UDP-Mux 注册表被复用。
+        crate::proxy::udp_mux::unregister_pool(self);
         if let Ok(mut q) = self.queue.try_lock() {
             let n = q.len();
             q.clear();
@@ -1259,6 +1275,10 @@ impl WarmPool {
                 tracing::info!("WarmPool: purge_idle 触发, 恢复后台预热并重置认证失败计数");
             }
         }
+        // 无条件递增代次 ([POOL-03]): 即使下方 try_lock 因锁竞争失败,
+        // 下一次 pop_valid_tunnel() / refill_or_take() 也会立即丢弃旧代次隧道,
+        // 不派发给业务 (修锁竞争静默丢弃清理的问题)。
+        self.purge_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut q) = self.queue.try_lock() {
             let n = q.len();
             q.clear();
@@ -1267,6 +1287,12 @@ impl WarmPool {
         }
         // 需求唤醒: 池已清空, builder 可立即恢复补货 (唤醒退避/需求等待)
         self.demand_notify.notify_one();
+    }
+
+    /// 是否已停机 ([POOL-03]): shutdown 后 `get()` 必须立即返回 Err,
+    /// 不得发起 on-demand 拨号, 也不得苦等 10s 后台补货。
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
     }
 
     /// 查询当前是否处于认证失败暂停状态
@@ -1570,11 +1596,22 @@ impl WarmPool {
     /// \> 50ms 计一次 wait_event. Manager task 用此比率决定下周期 target 调整.
     /// 从空闲队列中弹出一个未过期且健康的隧道 (0 延迟)。
     async fn pop_valid_tunnel(&self) -> Option<Tunnel> {
+        let cur_gen = self.purge_gen.load(Ordering::SeqCst);
         let mut q = self.queue.lock().await;
         // LIFO (pop_back): 优先派发最新鲜 (最近入队) 的隧道。队列最老一条已接近
         // max_age (20–30s) 过期边缘, 易被蜂窝 CGNAT 静默掉表; 新隧道预期可用寿命
         // 更长、派发给活跃业务的价值更高, 老隧道留给 sweeper 按 max_age 回收。
-        while let Some(tunnel) = q.pop_back() {
+        while let Some((gen, tunnel)) = q.pop_back() {
+            // 旧代次隧道 (purge_idle 递增代次前入队, 含 try_lock 失败未及清理的):
+            // 立即丢弃并关闭, 不派发给业务 ([POOL-03])。
+            if gen < cur_gen {
+                tracing::debug!("WarmPool: 丢弃旧代次空闲隧道 (已冲刷, 不派发业务)");
+                tokio::spawn(async move {
+                    let mut t = tunnel;
+                    let _ = t.writer.send_close_notify().await;
+                });
+                continue;
+            }
             if tunnel.created_at.elapsed().as_secs() > tunnel.max_age_sec {
                 tracing::debug!(
                     "Tunnel reached max age ({}s), gracefully closing",
@@ -1602,11 +1639,19 @@ impl WarmPool {
     /// 阻塞等待空闲队列就绪。
     async fn wait_for_queue(&self) -> Result<Tunnel> {
         loop {
+            // 停机检查 ([POOL-03]): shutdown 后立即返回 Err, 不苦等 10s。
+            if self.is_shutdown() {
+                return Err(anyhow::anyhow!("pool is shutdown"));
+            }
             let notified = self.notify.notified();
             if let Some(tunnel) = self.pop_valid_tunnel().await {
                 return Ok(tunnel);
             }
             notified.await;
+            // 唤醒后立即复查: shutdown() 会 notify_waiters, 挂起请求必须立即退出。
+            if self.is_shutdown() {
+                return Err(anyhow::anyhow!("pool is shutdown"));
+            }
         }
     }
 
@@ -1617,6 +1662,11 @@ impl WarmPool {
     ///    立即发起并行的即时拨号 (On-Demand Dial)，同时与后台补货队列竞争 (Select Race)！
     ///    彻底消除单协程阶梯排队导致的"图片逐个断断续续加载"卡顿。
     pub async fn get(&self) -> Result<Tunnel> {
+        // 停机检查 ([POOL-03]): shutdown 后立即返回 Err,
+        // 不发起 on-demand 拨号, 也不苦等 10s。
+        if self.is_shutdown() {
+            return Err(anyhow::anyhow!("pool is shutdown"));
+        }
         self.metrics.total_gets.fetch_add(1, Ordering::Relaxed);
         let wait_start = Instant::now();
 
@@ -1637,6 +1687,9 @@ impl WarmPool {
         let brutal = self.brutal_state.clone();
         let stats = self.stats.clone();
         let permit = self.on_demand_sem.clone().try_acquire_owned().ok();
+        // on-demand 建连时刻的代次快照 ([POOL-03]): 回流时若已跨越 purge 代次,
+        // 该隧道会在派发时被丢弃。
+        let build_gen = self.purge_gen.load(Ordering::SeqCst);
 
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             let Some(permit) = permit else {
@@ -1672,7 +1725,7 @@ impl WarmPool {
                             }
                             // 回流策略: 队列未达目标水位时, on-demand 连接先沉淀进池
                             // (后续请求复用, 平滑对外流量形态), 再从池取一条返回
-                            self.refill_or_take(tunnel).await
+                            self.refill_or_take(tunnel, build_gen).await
                         }
                         Err(e) => {
                             debug!("WarmPool: On-demand 建连失败, 回落等待池: {e}");
@@ -1707,7 +1760,10 @@ impl WarmPool {
     /// - 队列未达目标水位 → 连接沉淀进池 (后续请求复用, 避免每波突发都全新建握手),
     ///   再从池取一条**健康**连接返回 (pop_valid_tunnel 跳过 stale);
     /// - 池已满 → 直接使用本连接。
-    async fn refill_or_take(&self, tunnel: Tunnel) -> Result<Tunnel> {
+    async fn refill_or_take(&self, tunnel: Tunnel, build_gen: u64) -> Result<Tunnel> {
+        if self.is_shutdown() {
+            return Err(anyhow::anyhow!("pool is shutdown"));
+        }
         let should_refill = {
             let q = self.queue.lock().await;
             q.len() < self.target_size.load(Ordering::Relaxed)
@@ -1715,7 +1771,7 @@ impl WarmPool {
         if should_refill {
             {
                 let mut q = self.queue.lock().await;
-                q.push_back(tunnel);
+                q.push_back((build_gen, tunnel));
             }
             // ⚠️ 回流必须 notify: 否则 wait_for_queue 里挂起的请求不被唤醒,
             //    池子补充了也拿不到 (实测 20 请求渐进到 8s 的根因之一)
@@ -1750,7 +1806,7 @@ impl WarmPool {
         let mut total = 0usize;
         {
             let q = self.queue.lock().await;
-            for t in q.iter() {
+            for (_gen, t) in q.iter() {
                 // 物理 TCP 隧道 → Some(fd) 调 brutal。嵌套 (Mirage-over-X, Boxed) 隧道也在池里但
                 // 无裸 fd → None → 跳过 brutal (其拥塞控制由 underlying 出站的物理层负责)。
                 if let Some(fd) = t.get_raw_fd() {
@@ -1803,7 +1859,7 @@ impl WarmPool {
             }
         }
         if let Ok(q) = self.queue.try_lock() {
-            for t in q.iter() {
+            for (_gen, t) in q.iter() {
                 if let Some(fd) = t.get_raw_fd() {
                     collect_fd(fd);
                 }
@@ -1941,8 +1997,8 @@ mod warm_pool_dispatch_tests {
         let new_created_at = new_tunnel.created_at;
 
         let mut q = pool.queue.lock().await;
-        q.push_back(old_tunnel);
-        q.push_back(new_tunnel);
+        q.push_back((0, old_tunnel));
+        q.push_back((0, new_tunnel));
         drop(q);
 
         let popped = pool
@@ -1981,5 +2037,75 @@ mod warm_pool_dispatch_tests {
         assert_eq!(rc, 0, "getsockopt(TCP_USER_TIMEOUT) 应成功");
         assert_eq!(val, TUNNEL_TCP_USER_TIMEOUT_MS);
         assert_eq!(TUNNEL_TCP_USER_TIMEOUT_MS, 12_000);
+    }
+
+    /// 回归 [POOL-03]: `shutdown()` 后 `get()` 必须立即返回 Err ——
+    /// 不发起 on-demand 拨号, 也不苦等 10s 后台补货。
+    #[tokio::test]
+    async fn get_after_shutdown_returns_err_immediately() {
+        let pool = test_pool();
+        assert!(!pool.is_shutdown());
+        pool.shutdown();
+        assert!(pool.is_shutdown());
+
+        let start = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(3), pool.get()).await;
+        match res {
+            Ok(Err(e)) => assert!(e.to_string().contains("shutdown"), "错误信息: {e}"),
+            Ok(Ok(_)) => panic!("已停机的池不得派发隧道"),
+            Err(_) => panic!("停机后的 get() 应立即返回, 不得苦等 10s"),
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    /// 回归 [POOL-03]: 空池上已在 `wait_for_queue` 挂起的 `get()`, 在 `shutdown()`
+    /// 后必须立即被唤醒并以 Err 退出 (notify_waiters 唤醒 + 停机标志复查),
+    /// 不得苦等 10s。
+    #[tokio::test]
+    async fn waiting_get_wakes_and_errors_on_shutdown() {
+        let pool = Arc::new(test_pool());
+        let pool2 = Arc::clone(&pool);
+        let handle = tokio::spawn(async move { pool2.get().await });
+        // 等待 get() 进入 wait_for_queue (空池 + on-demand 拨 127.0.0.1:8443 必被拒)。
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let start = Instant::now();
+        pool.shutdown();
+        let res = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("shutdown 后挂起的 get() 必须被唤醒退出")
+            .expect("任务不应 panic");
+        assert!(res.is_err(), "停机后的 get() 应返回 Err");
+        assert!(start.elapsed() < Duration::from_millis(1_000));
+    }
+
+    /// 回归 [POOL-03]: `purge_idle()` 的 try_lock 因锁竞争失败 (队列锁被别人持有)
+    /// 时, 代次计数器仍必须递增; 下一次 `pop_valid_tunnel()` 立即丢弃旧代次隧道,
+    /// 不派发给业务 (修锁竞争静默丢弃清理的问题)。
+    #[tokio::test]
+    async fn purge_idle_bumps_gen_even_when_lock_contended() {
+        let pool = test_pool();
+        let (tunnel, _server) = make_loopback_tunnel().await;
+        let old_gen = pool.purge_gen.load(Ordering::SeqCst);
+
+        // 持有队列锁, 强制 purge_idle 的 try_lock 失败。
+        let mut q = pool.queue.lock().await;
+        q.push_back((old_gen, tunnel));
+        pool.purge_idle();
+        assert_eq!(
+            pool.purge_gen.load(Ordering::SeqCst),
+            old_gen + 1,
+            "try_lock 失败时代次仍必须递增"
+        );
+        assert_eq!(
+            q.len(),
+            1,
+            "try_lock 失败: 旧隧道仍在队列, 等待下次派发时清理"
+        );
+        drop(q);
+
+        // 下一次派发: 旧代次隧道必须被立即丢弃, 不得返回给业务。
+        assert!(pool.pop_valid_tunnel().await.is_none());
+        pool.shutdown();
     }
 }

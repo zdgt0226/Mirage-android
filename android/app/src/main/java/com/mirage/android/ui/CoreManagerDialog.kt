@@ -16,7 +16,6 @@ import com.mirage.android.R
 import com.mirage.android.core.CoreController
 import com.mirage.android.core.CoreManager
 import com.mirage.android.core.CoreSource
-import com.mirage.android.core.NativeLoader
 import com.mirage.android.data.model.CoreInfo
 import com.mirage.android.databinding.DialogCoreManagerBinding
 import com.mirage.android.ui.adapter.CoreAdapter
@@ -46,6 +45,8 @@ class CoreManagerDialog(
         adapter = CoreAdapter(
             onSelect = { core ->
                 coreManager.setActiveCore(core.id)
+                // [ANDROID-04] 新内核须重启 :core 进程后才真正生效
+                CoreController.restartCoreProcess(context)
                 adapter?.setActiveId(core.id)
                 updateCurrentCoreView()
                 onCoreChanged()
@@ -57,6 +58,8 @@ class CoreManagerDialog(
                     .setMessage(context.getString(R.string.core_delete_message, core.name))
                     .setPositiveButton(R.string.delete) { _, _ ->
                         coreManager.deleteCore(core.id)
+                        // [ANDROID-04] 删除的若是当前激活内核, 须重启 :core 装载新激活内核
+                        CoreController.restartCoreProcess(context)
                         refreshList()
                         updateCurrentCoreView()
                         onCoreChanged()
@@ -85,6 +88,8 @@ class CoreManagerDialog(
 
         b.btnResetBuiltin.setOnClickListener {
             coreManager.resetToBuiltin()
+            // [ANDROID-04] 切回内置内核后须重启 :core 重新装载 .so
+            CoreController.restartCoreProcess(context)
             adapter?.setActiveId(CoreInfo.BUILTIN_ID)
             updateCurrentCoreView()
             onCoreChanged()
@@ -189,11 +194,17 @@ class CoreManagerDialog(
                 } else {
                     val latest = releases.first()
                     val activeCore = coreManager.getActiveCore()
-                    val existing = coreManager.cores.value.firstOrNull { core ->
-                        (!core.isBuiltin) && (
-                            (!latest.expectedSha256.isNullOrBlank() && core.sha256.equals(latest.expectedSha256, ignoreCase = true)) ||
-                            core.name.equals("Mirage-rs ${latest.tagName}", ignoreCase = true)
-                        ) && core.file?.exists() == true
+                    // [ANDROID-05] 严禁按名称绕过哈希匹配本地内核; 仅当 release 带有效 SHA-256
+                    // 且本地元数据哈希与磁盘文件存在时才考虑本地命中 (缺少摘要一律交由下载门禁拒绝)。
+                    val expectedSha = latest.expectedSha256?.trim()?.takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
+                    val existing = if (expectedSha != null) {
+                        coreManager.cores.value.firstOrNull { core ->
+                            !core.isBuiltin &&
+                                core.sha256.equals(expectedSha, ignoreCase = true) &&
+                                core.file?.exists() == true
+                        }
+                    } else {
+                        null
                     }
 
                     if (existing != null) {
@@ -205,6 +216,8 @@ class CoreManagerDialog(
                             ).show()
                         } else {
                             coreManager.setActiveCore(existing.id)
+                            // [ANDROID-04] 切换到本地内核后须重启 :core 装载新激活内核
+                            CoreController.restartCoreProcess(context)
                             refreshList()
                             updateCurrentCoreView()
                             onCoreChanged()
@@ -256,6 +269,8 @@ class CoreManagerDialog(
             result.onSuccess { core ->
                 android.util.Log.i("Mirage", "[loader] 在线内核下载并校验通过: ${core.name} (SHA: ${core.sha256})")
                 coreManager.setActiveCore(core.id)
+                // [ANDROID-04] 新下载的内核须重启 :core 进程后才真正生效
+                CoreController.restartCoreProcess(context)
                 refreshList()
                 updateCurrentCoreView()
                 onCoreChanged()
@@ -279,6 +294,8 @@ class CoreManagerDialog(
             if (result.isSuccess) {
                 val core = result.getOrThrow()
                 coreManager.setActiveCore(core.id)
+                // [ANDROID-04] 新导入的内核须重启 :core 进程后才真正生效
+                CoreController.restartCoreProcess(context)
                 refreshList()
                 updateCurrentCoreView()
                 onCoreChanged()
@@ -310,7 +327,9 @@ class CoreManagerDialog(
         val b = binding ?: return
         val active = coreManager.getActiveCore()
         b.tvCurrentCoreName.text = active.name
-        val loadedVer = CoreController.getCoreVersion().ifBlank { NativeLoader.getLoadedVersion() }.ifBlank { active.version }
+        // [ANDROID-13] 运行时版本仅取 :core 的 AIDL; 不得回退
+        // NativeLoader.getLoadedVersion() —— 那会在 UI 进程触发 System.loadLibrary。
+        val loadedVer = CoreController.getCoreVersion().ifBlank { active.version }
         b.tvCurrentCoreVersion.text = "$loadedVer (${active.abi})"
     }
 }

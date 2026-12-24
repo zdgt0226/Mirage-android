@@ -348,6 +348,10 @@ class VpnRepository(private val context: Context) {
         if (isRunning) {
             _vpnState.value = VpnState.Connected(nodeRepo.getSelectedNode())
             startTelemetry()
+        } else if (_vpnState.value is VpnState.Connecting) {
+            // :core 启动过程中 isRunning() 会短暂为 false: 保留 Connecting 过渡态,
+            // 不覆盖为 Disconnected 也不停遥测, 等待启动结果回调或超时兜底。
+            android.util.Log.d("Mirage", "[vpn] checkCurrentState: 连接中, 保留 Connecting 过渡态")
         } else {
             _vpnState.value = VpnState.Disconnected
             stopTelemetry()
@@ -376,26 +380,11 @@ class VpnRepository(private val context: Context) {
         // 启动前清理残留 Fake-IP 与 DNS 缓存
         runCatching { CoreController.clearDnsCache() }
 
-        val appFilterConfig = com.mirage.android.core.AppFilterStore.getConfig(context)
-        val intent = Intent(context, CoreService::class.java).apply {
-            putExtra("start_sequence", seq)
-            putExtra("uri", selected.uri)
-            putExtra("pool_size", nodeRepo.getPoolSize())
-            putExtra("bypass_lan", _isBypassLanEnabled.value)
-            putExtra("enable_ipv6", _isIpv6Enabled.value)
-            putExtra("mtu", com.mirage.android.core.TunConfigStore.getMtu(context))
-            putExtra("app_filter_json", com.mirage.android.core.AppFilterStore.toJson(appFilterConfig))
-            putExtra("rules_json", com.mirage.android.core.RuleStore.toJson(context))
-            putExtra("direct_dns", dnsRepo.getDirectDns())
-            putExtra("remote_dns", dnsRepo.getRemoteDns())
-            putExtra("block_quic", _isBlockQuic.value)
-            putExtra("udp_mux", _isUdpMux.value)
-            putExtra("auto_reconnect", com.mirage.android.core.SettingsStore.isAutoReconnect(context))
-            putExtra("check_interval", com.mirage.android.core.SettingsStore.getCheckIntervalSec(context))
-            putExtra("failover_mode", com.mirage.android.core.SettingsStore.getFailoverMode(context))
-            putExtra("outbound_mode", _outboundMode.value)
-            // 注意: 节点全表不走 Intent, 见下方 pushNodesToCore 的说明。
-        }
+        // 统一启动 Intent 构造器 (与磁贴路径同源): DNS/IPv6/MTU/bypassLAN/QUIC/UDP Mux/
+        // 分应用/规则/出站模式等配置默认一律从持久化 Store 读取, 杜绝不同启动入口
+        // 携带配置不一致的漂移。
+        // 注意: 节点全表不走 Intent, 见下方 pushNodesToCore 的说明。
+        val intent = CoreService.buildStartIntent(context, selected.uri, startSequence = seq)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             context.startForegroundService(intent)
         } else {
@@ -462,9 +451,12 @@ class VpnRepository(private val context: Context) {
         pushNodesJob = null
         CoreController.cancelPending(PENDING_PUSH_NODES)
 
-        // 若当前服务已确认未运行，直接收尾，无需等待不存在的服务停止确认
-        if (CoreController.isBound() && !CoreController.isRunning()) {
-            android.util.Log.d("VpnRepository", "stopVpn: 服务已未运行，直接置 Disconnected")
+        // 仅当已绑定且内核确认未运行**且**不处于「连接中」过渡态时才直接收尾, 无需等待不存在的服务停止确认。
+        // 1. 未绑定时 CoreController.isRunning() 恒为 false, 绝不可短路 (VPN 可能正在后台运行);
+        // 2. 处于 Connecting 时绝不可短路: 此时 :core 可能正在建隧道, isRunning() 尚为 false,
+        //    短路会丢失停止指令, 隧道几秒后建立成功, 表现为「点断开后 VPN 自己回来了」。
+        if (CoreController.isBound() && !CoreController.isRunning() && _vpnState.value !is VpnState.Connecting) {
+            android.util.Log.d("VpnRepository", "stopVpn: 已绑定且内核未运行、非连接中, 直接置 Disconnected")
             _vpnState.value = VpnState.Disconnected
             _connections.value = emptyList()
             stopTelemetry()

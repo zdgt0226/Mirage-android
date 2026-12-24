@@ -37,6 +37,9 @@ const FIRST_DOWNLINK_TIMEOUT: Duration = Duration::from_secs(8);
 /// 并发 UDP 流上限 (每流一条隧道, 别抽干 WarmPool; 超限回送 ICMP Port Unreachable
 /// → 客户端 QUIC 快速回落 TCP, 不再静默丢包黑洞)。
 const MAX_FLOWS: usize = 512;
+/// 回程累积缓冲区硬上限 ([TUN-16]): 畸形帧风暴导致始终解不出完整帧时,
+/// 封顶 256KB 并拆流, 防无界累积 OOM。
+const MAX_UDP_ACC_BYTES: usize = 256 * 1024;
 static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
 /// WireGuard 直连探测窗口: 窗口内未收到合法 WG 握手回包 (Type 2/3) 即平滑回落
 /// Mirage 代理路径 (覆盖常见 RTT + 一次客户端重传间隔, 不显著拖慢非 WG 流)。
@@ -66,7 +69,10 @@ pub struct FlowKey {
 /// UDP 流管理器 (挂在 TunStack 上)。
 pub struct UdpEngine {
     flows: StdMutex<HashMap<FlowKey, Arc<UdpFlow>>>,
-    engine: Arc<Engine>,
+    /// 引擎引用 ([TUN-01]): 与 `TunStack.engine` 共享**同一个** `ArcSwap` 槽位。
+    /// 运行时热切换 (setNode / failover) 时 `feed()` 经 `load_full()` 自动看到新引擎,
+    /// 不再持有已 shutdown 的旧引擎继续向其派发流量。
+    engine: Arc<arc_swap::ArcSwap<Engine>>,
 }
 
 struct UdpFlow {
@@ -75,7 +81,7 @@ struct UdpFlow {
 }
 
 impl UdpEngine {
-    pub fn new(engine: Arc<Engine>) -> Self {
+    pub fn new(engine: Arc<arc_swap::ArcSwap<Engine>>) -> Self {
         Self {
             flows: StdMutex::new(HashMap::new()),
             engine,
@@ -109,8 +115,9 @@ impl UdpEngine {
             return;
         }
 
-        // 新流首包: 锁外执行规则判定。
-        let fake_domain = self.engine.fake_ip_reverse(&dst.ip());
+        // 新流首包: 锁外执行规则判定 (恒取当前引擎, [TUN-01])。
+        let engine = self.engine.load_full();
+        let fake_domain = engine.fake_ip_reverse(&dst.ip());
 
         // 规则拦截 (Block / Reject): 立即回送 ICMP Port Unreachable 并丢弃
         if crate::direct::should_block(fake_domain.as_deref(), Some(dst.ip())) {
@@ -159,7 +166,7 @@ impl UdpEngine {
                 map.insert(key, flow);
                 GLOBAL_FLOW_COUNT.store(map.len(), std::sync::atomic::Ordering::Relaxed);
                 let stack = Arc::clone(&stack);
-                let eng = Arc::clone(&self.engine);
+                let eng = self.engine.load_full();
                 tokio::spawn(async move {
                     udp_flow_relay(stack, eng, key, rx).await;
                 });
@@ -524,6 +531,14 @@ async fn udp_flow_relay(
             };
             got_downlink = true;
             acc.extend_from_slice(&chunk);
+            // 累积缓冲区硬上限 ([TUN-16]): 畸形帧风暴导致始终解不出完整帧时封顶拆流, 防 OOM。
+            if acc.len() > MAX_UDP_ACC_BYTES {
+                warn!(
+                    "[TUN-UDP] 回程累积缓冲超过 {} 字节 (疑似畸形帧风暴), 断开本流防 OOM",
+                    MAX_UDP_ACC_BYTES
+                );
+                break;
+            }
             while let Some((payload, consumed)) = parse_udp_frame_payload(&acc) {
                 acc.drain(..consumed);
                 if !payload.is_empty() {
@@ -638,7 +653,13 @@ fn parse_udp_frame_payload(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut off = 1usize;
     match frame[0] {
         0x03 => {
-            let dlen = *frame.get(1)? as usize;
+            // 畸形帧防护 ([TUN-03]): 帧长恰为 1 (如字节序列 `00 01 03`) 时 dlen 字节缺失。
+            // 原实现 `*frame.get(1)?` 会返回 None, 外层既不消费也不推进, 累积缓冲
+            // 被该畸形帧永久堵死 (死锁 + OOM); 改为按空帧消费丢弃, 后续帧继续解析。
+            let Some(&dlen_byte) = frame.get(1) else {
+                return Some(empty);
+            };
+            let dlen = dlen_byte as usize;
             off += 1;
             if frame.len() < off + dlen + 2 {
                 return Some(empty);
@@ -669,8 +690,8 @@ fn parse_udp_frame_payload(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
 
 fn build_reply_ip(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
     match (src, dst) {
-        (SocketAddr::V4(s), SocketAddr::V4(d)) => Some(build_ipv4_udp(s, d, payload)),
-        (SocketAddr::V6(s), SocketAddr::V6(d)) => Some(build_ipv6_udp(s, d, payload)),
+        (SocketAddr::V4(s), SocketAddr::V4(d)) => build_ipv4_udp(s, d, payload),
+        (SocketAddr::V6(s), SocketAddr::V6(d)) => build_ipv6_udp(s, d, payload),
         _ => None, // v4↔v6 不混 (回程与请求同族)
     }
 }
@@ -716,7 +737,12 @@ fn build_ipv4_udp(
     src: std::net::SocketAddrV4,
     dst: std::net::SocketAddrV4,
     payload: &[u8],
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
+    // 长度边界 ([TUN-16]): IPv4 UDP 载荷上限 = 65535 - 20 (IP 头) - 8 (UDP 头)。
+    // 超限直接拒绝, 消除 `as u16` 截断回绕生成 total_len 缩短的畸形包。
+    if payload.len() > 65_507 {
+        return None;
+    }
     let udp_len = 8 + payload.len();
     let total_len = 20 + udp_len;
     let mut pkt = vec![0u8; total_len];
@@ -754,14 +780,18 @@ fn build_ipv4_udp(
     pseudo.extend_from_slice(&u[..udp_len]);
     let csum = udp_checksum_nonzero(&pseudo);
     pkt[20 + 6..20 + 8].copy_from_slice(&csum.to_be_bytes());
-    pkt
+    Some(pkt)
 }
 
 fn build_ipv6_udp(
     src: std::net::SocketAddrV6,
     dst: std::net::SocketAddrV6,
     payload: &[u8],
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
+    // 长度边界 ([TUN-16]): IPv6 UDP 载荷上限 = 65535 - 8 (UDP 头)。
+    if payload.len() > 65_527 {
+        return None;
+    }
     let udp_len = 8 + payload.len();
     let total_len = 40 + udp_len;
     let mut pkt = vec![0u8; total_len];
@@ -792,7 +822,7 @@ fn build_ipv6_udp(
     pseudo.extend_from_slice(&u[..udp_len]);
     let csum = udp_checksum_nonzero(&pseudo);
     pkt[40 + 6..40 + 8].copy_from_slice(&csum.to_be_bytes());
-    pkt
+    Some(pkt)
 }
 
 /// 构造 ICMP Port Unreachable (Type 3, Code 3) 数据报, 回送给发送者 (触发客户端 QUIC 瞬间降级到 TCP HTTP/2)
@@ -1104,11 +1134,91 @@ mod tests {
         // 回归: IP 头 12-15 = 源, 16-19 = 目的 (早前写反导致回程包地址颠倒)
         let src: std::net::SocketAddrV4 = "198.19.0.53:53".parse().unwrap();
         let dst: std::net::SocketAddrV4 = "198.18.0.1:39261".parse().unwrap();
-        let pkt = build_ipv4_udp(src, dst, b"x");
+        let pkt = build_ipv4_udp(src, dst, b"x").expect("合法长度载荷应能构造回程 IPv4 包");
         assert_eq!(&pkt[12..16], &[198, 19, 0, 53], "12-15 应是源地址");
         assert_eq!(&pkt[16..20], &[198, 18, 0, 1], "16-19 应是目的地址");
         assert_eq!(&pkt[20..22], &[0, 53], "UDP 源端口");
         assert_eq!(&pkt[22..24], &[153, 93], "UDP 目的端口 (39261)");
+    }
+
+    /// 回归 [TUN-03]: 畸形完整帧 `00 01 03` (flen=1, 0x03 分支缺 dlen 字节)
+    /// 必须按空帧消费丢弃, 后续合法帧仍能继续解析 (原实现 `?` 返回 None
+    /// 导致外层永不 drain, 累积缓冲被永久堵死 → 死锁 + OOM)。
+    #[test]
+    fn parse_udp_frame_consumes_truncated_domain_frame() {
+        let mut stream: Vec<u8> = vec![0x00, 0x01, 0x03];
+        // 紧随其后的合法帧 (ATYP=0x01 IPv4 + 2B port + 2B payload):
+        // flen = 1 (ATYP) + 4 (IPv4) + 2 (port) + 2 (payload) = 9
+        stream.extend_from_slice(&[0x00, 0x09]);
+        stream.push(0x01);
+        stream.extend_from_slice(&[203, 0, 113, 1]); // 203.0.113.1 (RFC 5737 TEST-NET-3)
+        stream.extend_from_slice(&53u16.to_be_bytes());
+        stream.extend_from_slice(b"hi");
+
+        let (payload, consumed) = parse_udp_frame_payload(&stream)
+            .expect("畸形完整帧必须被消费丢弃, 不得返回 None (否则永久堵死 acc)");
+        assert_eq!(consumed, 3);
+        assert!(payload.is_empty());
+
+        // 模拟外层 drain(..consumed) 后, 后续合法帧必须能继续解析。
+        let rest = stream.split_off(consumed);
+        let (payload, consumed2) =
+            parse_udp_frame_payload(&rest).expect("消费畸形帧后应能继续解析后续合法帧");
+        assert_eq!(payload, b"hi");
+        assert_eq!(consumed2, 2 + 9);
+    }
+
+    /// 回归 [TUN-16]: 回程 payload 超出 IPv4/IPv6 UDP 上限必须返回 None,
+    /// 消除 `as u16` 截断回绕生成 total_len 缩短的畸形包。
+    #[test]
+    fn build_reply_ip_rejects_oversized_payload() {
+        let src: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let dst: SocketAddr = "203.0.113.2:53421".parse().unwrap();
+        // IPv4 载荷上限 = 65535 - 20 (IP 头) - 8 (UDP 头) = 65507
+        assert!(
+            build_reply_ip(src, dst, &vec![0u8; 65_507]).is_some(),
+            "恰好到上限应能构造"
+        );
+        assert!(
+            build_reply_ip(src, dst, &vec![0u8; 65_508]).is_none(),
+            "超限 1 字节必须拒绝 (防 u16 截断回绕)"
+        );
+        // IPv6 载荷上限 = 65535 - 8 (UDP 头) = 65527
+        let src6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let dst6: SocketAddr = "[2001:db8::2]:53421".parse().unwrap();
+        assert!(build_reply_ip(src6, dst6, &vec![0u8; 65_527]).is_some());
+        assert!(build_reply_ip(src6, dst6, &vec![0u8; 65_528]).is_none());
+    }
+
+    /// 回归 [TUN-01]: UdpEngine 与 TunStack 共享同一个 ArcSwap<Engine> 槽位,
+    /// 热切换引擎后 load_full() 必须读到新引擎。
+    #[tokio::test]
+    async fn udp_engine_sees_engine_swapped_via_shared_arcswap() {
+        // 仅使用 RFC 5737 保留地址, 不涉及任何真实端点。
+        let node = |server: &str, tag: &str| crate::engine::NodeInfo {
+            tag: tag.to_string(),
+            server: server.to_string(),
+            server_port: 8443,
+            password: "test".to_string(),
+            sni: "example.com".to_string(),
+            pool_size: 4,
+            pfs: false,
+            udp_mux: None,
+        };
+        let e1 = Engine::new(&node("198.51.100.1", "proxy-test-a")).unwrap();
+        let e2 = Engine::new(&node("203.0.113.1", "proxy-test-b")).unwrap();
+        let slot = Arc::new(arc_swap::ArcSwap::from(Arc::clone(&e1)));
+        let udp = UdpEngine::new(Arc::clone(&slot));
+        assert!(
+            Arc::ptr_eq(&udp.engine.load_full(), &e1),
+            "初始状态应读到引擎 1"
+        );
+        // 模拟 TunStack::swap_engine 热切换
+        slot.swap(Arc::clone(&e2));
+        assert!(
+            Arc::ptr_eq(&udp.engine.load_full(), &e2),
+            "热切换后 UdpEngine 必须读到新引擎"
+        );
     }
 
     #[test]

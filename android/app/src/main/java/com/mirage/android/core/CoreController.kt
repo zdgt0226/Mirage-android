@@ -151,6 +151,35 @@ object CoreController {
         }
     }
 
+    /**
+     * 切换/导入/重置内核后重启 :core 进程 ([ANDROID-04])。
+     *
+     * 自定义 .so 一旦被 System.load 装载, 其文件内容就无法对运行中的进程安全地
+     * 原地替换 (mmap 文件被截断 -> SIGBUS)。新内核真正生效的唯一可靠办法是杀掉
+     * 整个 :core 进程, 由下次连接/重连拉起全新进程重新执行 NativeLoader.load()。
+     *
+     * 步骤:
+     * 1. 发送 ACTION_RELOAD_CORE_PROCESS —— :core 自行安全拆除 VPN 后 stopSelf +
+     *    killProcess 退出 (见 CoreService.onStartCommand); 若 :core 未在运行,
+     *    startService 只会短暂拉起一个空壳实例并在收到该 action 后自行终止,
+     *    副作用可忽略;
+     * 2. unbind 解除当前 UI 绑定, 避免系统旧连接残留或回调继续流入 UI;
+     * 3. 短暂延迟后重新绑定, 恢复 UI 状态监听 (VpnRepository 在下次连接时也会
+     *    重新 bind, 此处只是兼保)。
+     */
+    fun restartCoreProcess(context: Context) {
+        val appCtx = context.applicationContext
+        val intent = Intent(appCtx, CoreService::class.java).apply {
+            action = CoreService.ACTION_RELOAD_CORE_PROCESS
+        }
+        runCatching { appCtx.startService(intent) }
+            .onFailure { android.util.Log.w("CoreController", "restartCoreProcess: 发送内核切换请求失败: ${it.message}") }
+        unbind(appCtx)
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            bind(appCtx)
+        }, 300L)
+    }
+
     fun isBound(): Boolean = bound && service != null
 
     /**
@@ -249,14 +278,18 @@ object CoreController {
     fun getConnectionsJson(): String = call { it.connectionsJson } ?: "[]"
     fun recentLogs(): Array<String> = call { it.recentLogs() } ?: emptyArray()
     fun testNode(uri: String, timeoutMs: Int): Long = call { it.testNode(uri, timeoutMs) } ?: -1
-    fun loadGeoFiles(geositePath: String = "", geoipPath: String = ""): String =
-        call { it.loadGeoFiles(geositePath, geoipPath) } ?: runCatching {
-            MirageNative.loadGeoFiles(geositePath, geoipPath)
-        }.getOrDefault("{\"status\":\"error\"}")
-    fun getGeoTagsDetail(): String =
-        call { it.geoTagsDetail } ?: runCatching {
-            MirageNative.getGeoTagsDetail()
-        }.getOrDefault("{}")
+    /**
+     * 让 :core 加载 Geo 文件。未绑定或 Binder 异常时返回 null。
+     *
+     * **不得回退 MirageNative**: UI 进程未绑定时回退 loadGeoFiles 会触发
+     * System.loadLibrary("mirage_jni") 在 UI 进程装载内核, 两个进程各持一份
+     * 互相独立且互相伤害的内核状态。调用方 (GeoManager) 据本进程是否已装载
+     * 内核自行决定是否直接走 JNI。
+     */
+    fun loadGeoFiles(geositePath: String = "", geoipPath: String = ""): String? =
+        call { it.loadGeoFiles(geositePath, geoipPath) }
+    /** 未绑定或 Binder 异常时返回空 JSON, 同样不得回退在 UI 进程装载 .so。 */
+    fun getGeoTagsDetail(): String = call { it.geoTagsDetail } ?: "{}"
     fun getDiagnosticSnapshotJson(): String =
         call { it.diagnosticSnapshotJson } ?: "{}"
     /**

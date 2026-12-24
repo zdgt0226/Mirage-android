@@ -52,10 +52,9 @@ class MirageTileService : TileService() {
                 startActivityAndCollapseCompat(appIntent)
                 return
             }
-            val startIntent = Intent(this, CoreService::class.java).apply {
-                putExtra("uri", selected)
-                putExtra("pool_size", NodeStore.getPoolSize(this@MirageTileService))
-            }
+            // 统一启动 Intent 构造器 (与 VpnRepository.startVpn 同源):
+            // 磁贴启动不得丢失用户的 DNS/IPv6/MTU/bypassLAN/QUIC/UDP Mux/分应用/规则/出站模式配置。
+            val startIntent = CoreService.buildStartIntent(this, selected)
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     startForegroundService(startIntent)

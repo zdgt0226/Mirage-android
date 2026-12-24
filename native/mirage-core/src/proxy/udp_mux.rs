@@ -350,6 +350,11 @@ impl MuxSet {
             .pool
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("mux: 底层 pool 已释放 (配置重载?)"))?;
+        // 停机检查 ([POOL-03]/[NEW-01]): 已 shutdown 的池不得再返回缓存的旧
+        // MuxTunnel, 也不得新建 mux 隧道。
+        if pool.is_shutdown() {
+            return Err(anyhow::anyhow!("mux: 底层 pool 已停机"));
+        }
         let idx = self.slot_for(key);
         let mut slot = self.slots[idx].lock().await;
         if let Some(t) = slot.as_ref() {
@@ -378,4 +383,73 @@ pub async fn get_mux_tunnel(pool: &Arc<WarmPool>, key: &FlowKey) -> anyhow::Resu
             .clone()
     };
     set.get(key).await
+}
+
+/// 移除给定 pool 对应的 MuxSet 注册表项 ([NEW-01])。
+/// 由 `WarmPool::shutdown()` 同步调用: 移除后已停机的池不再经注册表被复用。
+pub fn unregister_pool(pool: &WarmPool) {
+    let ptr = pool as *const WarmPool as usize;
+    if let Ok(mut reg) = REGISTRY.lock() {
+        reg.remove(&ptr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pool_arc() -> Arc<WarmPool> {
+        let cfg = Arc::new(crate::proxy::pool::PoolConfig {
+            server_host: "127.0.0.1".to_string(),
+            server_port: 8443,
+            password: "test".to_string(),
+            camouflage_host: "example.com".to_string(),
+            pool_size: 4,
+            underlying: None,
+            pfs: false,
+        });
+        let bs = Arc::new(crate::proxy::pool::BrutalState {
+            configured_rate: None,
+            current_rate: Arc::new(AtomicU64::new(0)),
+            base_rtt: None,
+            active_fds: Arc::new(StdMutex::new(std::collections::HashSet::new())),
+        });
+        Arc::new(WarmPool::new(cfg, bs))
+    }
+
+    /// 回归 [NEW-01]: `WarmPool::shutdown()` 同步清理 MuxSet 注册表项,
+    /// 已停机的池不再经注册表被复用。
+    #[tokio::test]
+    async fn unregister_pool_removes_registry_entry_on_shutdown() {
+        let pool = test_pool_arc();
+        let ptr = (&*pool as *const WarmPool) as usize;
+        REGISTRY
+            .lock()
+            .unwrap()
+            .insert(ptr, Arc::new(MuxSet::new(&pool, 2)));
+        assert!(REGISTRY.lock().unwrap().contains_key(&ptr));
+
+        pool.shutdown(); // 内部调用 unregister_pool
+        assert!(
+            !REGISTRY.lock().unwrap().contains_key(&ptr),
+            "shutdown 后注册表项必须被移除"
+        );
+    }
+
+    /// 回归 [POOL-03]: `MuxSet::get()` 对已停机的 pool 必须立即返回错误,
+    /// 不再返回缓存的旧 MuxTunnel 或新建 mux 隧道。
+    #[tokio::test]
+    async fn mux_set_get_rejects_shutdown_pool() {
+        let pool = test_pool_arc();
+        let set = MuxSet::new(&pool, 1);
+        pool.shutdown();
+        let key = FlowKey {
+            src: "127.0.0.1".parse().unwrap(),
+            src_port: 40_000,
+            dst: "198.51.100.1".parse().unwrap(),
+            dst_port: 53,
+        };
+        let res = set.get(&key).await;
+        assert!(res.is_err(), "已停机的 pool 不得派发 mux 隧道");
+    }
 }

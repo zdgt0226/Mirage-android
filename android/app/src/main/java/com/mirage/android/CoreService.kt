@@ -15,8 +15,11 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import androidx.core.app.NotificationCompat
 import com.mirage.android.core.GeoManager
 import com.mirage.android.core.ICoreCallback
@@ -303,6 +306,9 @@ class CoreService : VpnService() {
         } else {
             runCatching { MirageNative.setActiveNetwork(n?.networkHandle ?: 0L) }
             runCatching { MirageNative.flushPool() }
+            // 切网时同步清理直连/负 DNS 缓存: 旧网络的解析结果与负响应不得被新网络
+            // 复用 (Wi-Fi ↔ 蜂窝切换), 与内核侧 DNS_CACHE_GEN 代次机制形成闭环。
+            runCatching { MirageNative.clearDnsCache() }
             // 下沉方案 P1: 转发给内核。P2 据此区分「节点不可达」与「全网不可达」。
             runCatching { MirageNative.onNetworkChanged(n?.networkHandle ?: 0L, n != null) }
                 .onFailure { e ->
@@ -404,6 +410,19 @@ class CoreService : VpnService() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (action == ACTION_RELOAD_CORE_PROCESS) {
+            // [ANDROID-04] 旧 .so 已被本进程 mmap, 原地替换会 SIGBUS。先
+            // stopInternal 安全断开 VPN, 再 stopSelf, 短暂延迟后 killProcess
+            // 退出 —— 下次连接/重连会拉起全新 :core 进程重新执行
+            // NativeLoader.load() 装载新内核。
+            log("[core] 收到内核切换请求，停止服务并重启 :core 进程")
+            stopInternal()
+            stopSelf()
+            Handler(Looper.getMainLooper()).postDelayed({
+                Process.killProcess(Process.myPid())
+            }, 150L)
+            return START_NOT_STICKY
+        }
         if (intent == null) {
             // 系统在内存不足/停止后若尝试重启服务，无启动参数时不自启，通知系统终止
             stopSelf(startId)
@@ -479,7 +498,11 @@ class CoreService : VpnService() {
         // 直接驱动启动 (建 TUN + 内核), 不依赖 UI 后续 AIDL 调用
         val rc = startInternal(startCfg.uri, startCfg.poolSize)
         if (rc == RC_REJECTED_WHILE_STOPPING) {
-            log("[core] 启动请求因正在停止被拒绝 rc=$rc")
+            // 必须撤掉上方 startForegroundCompat 刚拉起的「正在连接」前台通知并 stopSelf(本 startId),
+            // 否则服务在拆除而孤立前台通知残留。failAndStop 内部有
+            // serviceState != Stopping 保护, 不会破坏正在进行的拆除状态机。
+            log("[core] 启动请求因正在停止被拒绝 rc=$rc, 清理前台通知")
+            failAndStop(startId)
             return START_NOT_STICKY
         }
         if (rc != 0) {
@@ -1505,6 +1528,13 @@ class CoreService : VpnService() {
         const val ACTION_VPN_STOPPED = "com.mirage.android.VPN_STOPPED"
         const val ACTION_VPN_STARTED = "com.mirage.android.VPN_STARTED"
 
+        /**
+         * 内核切换/导入/重置请求 ([ANDROID-04])。
+         * .so 一旦被 System.load 装载便无法对运行中的进程安全原地替换, :core
+         * 收到本 action 后须拆除 VPN 并自杀进程, 由下次连接拉起新进程装载新内核。
+         */
+        const val ACTION_RELOAD_CORE_PROCESS = "com.mirage.android.ACTION_RELOAD_CORE_PROCESS"
+
         /** startInternal: 停止流程进行中，本次启动请求被拒绝。 */
         const val RC_REJECTED_WHILE_STOPPING = -6
 
@@ -1571,6 +1601,60 @@ class CoreService : VpnService() {
         @JvmStatic
         fun clearActive(s: CoreService) {
             if (active === s) active = null
+        }
+
+        /**
+         * CoreService 启动 Intent 的统一构造入口 (UI 启动与快捷设置磁贴共用)。
+         *
+         * 历史教训 ([ANDROID-06]): 磁贴启动 Intent 只带 uri 与 pool_size,
+         * DNS/IPv6/MTU/bypassLAN/QUIC/UDP Mux/分应用/规则/出站模式等配置全部丢失,
+         * :core 回落到上一轮 serviceConfig 或陈旧 SharedPreferences, 表现为
+         * 「磁贴启动不生效用户设置」。这里把全部 extra 收拢在一处, 缺省值一律
+         * 从持久化 Store 读取, 保证两条启动路径携带完全一致的配置。
+         *
+         * 节点全表刻意不走 Intent (理由见 VpnRepository.pushNodesToCore 注释),
+         * 调用方须另行经 CoreController.updateNodes / runWhenConnected 推送。
+         */
+        fun buildStartIntent(
+            context: Context,
+            uri: String,
+            startSequence: Long = 0L,
+            poolSize: Int = NodeStore.getPoolSize(context),
+            bypassLan: Boolean = TunConfigStore.isBypassLanEnabled(context),
+            enableIpv6: Boolean = TunConfigStore.isIpv6Enabled(context),
+            mtu: Int = TunConfigStore.getMtu(context),
+            appFilterJson: String = com.mirage.android.core.AppFilterStore.toJson(
+                com.mirage.android.core.AppFilterStore.getConfig(context)
+            ),
+            rulesJson: String = RuleStore.toJson(context),
+            directDns: String = com.mirage.android.data.repository.DnsRepository.getInstance(context).getDirectDns(),
+            remoteDns: String = com.mirage.android.data.repository.DnsRepository.getInstance(context).getRemoteDns(),
+            blockQuic: Boolean = context.getSharedPreferences("mirage_vpn_prefs", Context.MODE_PRIVATE)
+                .getBoolean("block_quic", true),
+            udpMux: Boolean = context.getSharedPreferences("mirage_vpn_prefs", Context.MODE_PRIVATE)
+                .getBoolean("udp_mux", true),
+            autoReconnect: Boolean = SettingsStore.isAutoReconnect(context),
+            checkIntervalSec: Int = SettingsStore.getCheckIntervalSec(context),
+            failoverMode: String = SettingsStore.getFailoverMode(context),
+            outboundMode: Int = context.getSharedPreferences("mirage_routing_prefs", Context.MODE_PRIVATE)
+                .getInt("outbound_mode", 0)
+        ): Intent = Intent(context, CoreService::class.java).apply {
+            putExtra("start_sequence", startSequence)
+            putExtra("uri", uri)
+            putExtra("pool_size", poolSize)
+            putExtra("bypass_lan", bypassLan)
+            putExtra("enable_ipv6", enableIpv6)
+            putExtra("mtu", mtu)
+            putExtra("app_filter_json", appFilterJson)
+            putExtra("rules_json", rulesJson)
+            putExtra("direct_dns", directDns)
+            putExtra("remote_dns", remoteDns)
+            putExtra("block_quic", blockQuic)
+            putExtra("udp_mux", udpMux)
+            putExtra("auto_reconnect", autoReconnect)
+            putExtra("check_interval", checkIntervalSec)
+            putExtra("failover_mode", failoverMode)
+            putExtra("outbound_mode", outboundMode)
         }
 
         /**

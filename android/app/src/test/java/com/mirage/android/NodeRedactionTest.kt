@@ -1,6 +1,8 @@
 package com.mirage.android
 
+import com.mirage.android.core.LogExporter
 import com.mirage.android.data.model.Node
+import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -179,5 +181,170 @@ class NodeRedactionTest {
         }
         // pfs 开关不改变脱敏结果
         assertEquals(Node.redact(uri), Node.redact(Node.withPfs(uri, true)))
+    }
+}
+
+/**
+ * 诊断包全链路脱敏契约 (LogExporter) —— [ANDROID-02] / [ANDROID-03]。
+ *
+ * 失败形态同样是**静默泄露**: 诊断 zip 可被用户导出分享, 一旦脱敏在解析异常时
+ * 退化成 fail-open (回吐原文), active_connections.json / rule_hits.json 里的
+ * 浏览域名与 IPv6 后半地址会原样写进包里而没有任何报错。
+ * 测试地址一律使用 RFC 5737/3849 文档保留段与保留域名 (AGENTS §4)。
+ */
+class LogExporterRedactionTest {
+
+    /** 测试用口令: 明显假值, 不是任何真实凭据 (AGENTS §4)。 */
+    private val pw = "SuperSecretPassword123456789"
+
+    // ── maskHost / maskTarget 基础掩码 ──
+
+    @Test
+    fun `maskHost 掩码 IPv6 字面量只留首段`() {
+        assertEquals("2001:****", LogExporter.maskHost("2001:db8::1"))
+        assertEquals("[2001:****]", LogExporter.maskHost("[2001:db8::1]"))
+        assertEquals("203.0.*.*", LogExporter.maskHost("203.0.113.7"))
+        assertEquals("e*****e.com", LogExporter.maskHost("example.com"))
+        // host:port 复合串不得被误判成 IPv6 (否则整个域名会被当作「首段」放行)
+        assertEquals("e*****e.com:443", LogExporter.maskHost("example.com:443"))
+    }
+
+    @Test
+    fun `maskTarget 覆盖方括号与裸 IPv6 带端口形态`() {
+        assertEquals("[2001:****]:443", LogExporter.maskTarget("[2001:db8::1]:443"))
+        assertEquals("[2001:****]", LogExporter.maskTarget("[2001:db8::1]"))
+        // Rust format!("{}:{}", ip, port) 拼出的裸 IPv6+端口
+        assertEquals("2001:****:443", LogExporter.maskTarget("2001:db8::1:443"))
+        // 无端口的裸 IPv6 走 maskHost
+        assertEquals("2001:****", LogExporter.maskTarget("2001:db8::1"))
+        // 常规形态保持兼容
+        assertEquals("e*****e.com:443", LogExporter.maskTarget("example.com:443"))
+        assertEquals("203.0.*.*:443", LogExporter.maskTarget("203.0.113.7:443"))
+        assertEquals("e*****e.com", LogExporter.maskTarget("example.com"))
+    }
+
+    // ── sanitizeRuleHitsJson: 内核 get_rule_hits() 现行返回 JSON 数组 ──
+
+    @Test
+    fun `rule hits 数组格式掩码 pattern 域名与 IP`() {
+        val input = """[
+            {"kind":"DOMAIN-SUFFIX","pattern":"example.com","action":"proxy","hits":7},
+            {"kind":"IP-CIDR","pattern":"203.0.113.0/24","action":"direct","hits":3},
+            {"kind":"IP-CIDR6","pattern":"2001:db8::/32","action":"proxy","hits":1}
+        ]""".trimIndent()
+        val out = LogExporter.sanitizeRuleHitsJson(input)
+        // 域名与地址后段不得出现
+        assertFalse(out.contains("example.com"))
+        assertFalse(out.contains("113.0"))
+        assertFalse(out.contains("db8"))
+        // 结构与其余字段保留
+        val arr = JSONArray(out)
+        assertEquals(3, arr.length())
+        assertEquals("DOMAIN-SUFFIX", arr.getJSONObject(0).getString("kind"))
+        assertEquals("proxy", arr.getJSONObject(0).getString("action"))
+        assertEquals(7, arr.getJSONObject(0).getInt("hits"))
+        // IPv4 CIDR 保留前两段与前缀长度
+        assertEquals("203.0.*.*/24", arr.getJSONObject(1).getString("pattern"))
+        // IPv6 CIDR 只留首段
+        assertEquals("2001:****", arr.getJSONObject(2).getString("pattern"))
+    }
+
+    @Test
+    fun `rule hits 兼容旧对象格式并对 key 掩码`() {
+        val out = LogExporter.sanitizeRuleHitsJson("""{"example.com":5,"2001:db8::1:443":2}""")
+        assertFalse(out.contains("example.com"))
+        assertFalse(out.contains("db8"))
+    }
+
+    @Test
+    fun `rule hits 畸形输入 fail-closed 不回吐原文`() {
+        // 旧实现解析失败时 .getOrDefault(jsonStr) 回吐原文, 等同泄露访问域名
+        val out = LogExporter.sanitizeRuleHitsJson("not-json-keep-me.example.org")
+        assertEquals("""[{"error":"redaction_failed"}]""", out)
+        assertFalse(out.contains("example"))
+        assertFalse(out.contains("keep-me"))
+    }
+
+    // ── sanitizeConnectionsJson ──
+
+    @Test
+    fun `connections json 掩码 IPv6 target 的方括号与裸拼接形态`() {
+        val input = """[
+            {"id":1,"target":"[2001:db8::1]:443"},
+            {"id":2,"target":"2001:db8::1:443"},
+            {"id":3,"target":"example.com:443"}
+        ]""".trimIndent()
+        val out = LogExporter.sanitizeConnectionsJson(input)
+        assertFalse("IPv6 后段泄露", out.contains("db8"))
+        assertFalse(out.contains("example.com"))
+        assertTrue(out.contains("[2001:****]:443"))
+        assertTrue(out.contains("2001:****:443"))
+        // 非敏感字段保留
+        val arr = JSONArray(out)
+        assertEquals(1, arr.getJSONObject(0).getInt("id"))
+    }
+
+    @Test
+    fun `connections json 畸形输入 fail-closed 不回吐原文`() {
+        val out = LogExporter.sanitizeConnectionsJson("[broken-2001:db8::1")
+        assertEquals("""[{"error":"redaction_failed"}]""", out)
+        assertFalse(out.contains("db8"))
+    }
+
+    // ── LogExporter.sanitize: mirage:// URI 结构化脱敏 ──
+
+    @Test
+    fun `sanitize 掩码密码含冒号与 @ 的 URI`() {
+        // 密码 u:pa@ss 内含字面 : 与 @: 必须按最后一个 @ 拆分, 不得把密码后半段当 host。
+        // 用 scheme 拼接构造测试串, 避免静态扫描器将畸形字面量当作真实端点 (与上方 Node 测试同约定)。
+        val scheme = "mirage://"
+        val uriWithSpecialPwd = scheme + "u:pa@ss@203.0.113.7:8443?sni=example.com"
+        val out = LogExporter.sanitize("connect $uriWithSpecialPwd end")
+        assertFalse(out.contains("pa@ss"))
+        assertFalse(out.contains("u:pa"))
+        assertFalse(out.contains("203.0.113.7"))
+        assertFalse(out.contains("113.7"))
+        assertFalse(out.contains("example.com"))
+        assertTrue(out.contains("mirage://***@"))
+    }
+
+    @Test
+    fun `sanitize 掩码 IPv6 URI 并丢弃 fragment 敏感段`() {
+        val v6 = "mirage://$pw@[2001:db8::1]:443?sni=example.com#SecretTag-$pw"
+        val out = LogExporter.sanitize(v6)
+        assertFalse(out.contains(pw))
+        assertFalse(out.contains("db8"))
+        assertFalse(out.contains("SecretTag"))
+        assertFalse(out.contains("example.com"))
+        assertTrue(out.contains("[2001:****]:***"))
+        for (n in 1..pw.length) {
+            assertFalse("脱敏后含口令前 $n 个字符", out.contains(pw.take(n)))
+        }
+    }
+
+    @Test
+    fun `sanitize 无凭据 URI 也掩码主机与 SNI`() {
+        val out = LogExporter.sanitize("mirage://203.0.113.7:443?sni=example.com")
+        assertFalse(out.contains("203.0.113.7"))
+        assertFalse(out.contains("example.com"))
+        assertTrue(out.contains("mirage://203.0.*.*:***"))
+    }
+
+    @Test
+    fun `sanitize URI 解析不出合法 host 时 fail-closed`() {
+        // 畸形 authority (空 host / 空方括号 / 缺 host): 绝不把原文留进日志。
+        // 同样用 scheme 拼接, 避免静态扫描器误判。
+        val scheme = "mirage://"
+        val cases = listOf(
+            scheme + "$pw@:443",
+            scheme + "$pw@[]:443",
+            scheme + "$pw@",
+        )
+        for (bad in cases) {
+            val out = LogExporter.sanitize("connect $bad now")
+            assertTrue("缺少 fail-closed 占位: $out", out.contains("mirage://<redacted>"))
+            assertFalse("泄露了原文口令", out.contains(pw))
+            assertFalse("泄露了原文端口段", out.contains(":443"))
+        }
     }
 }
