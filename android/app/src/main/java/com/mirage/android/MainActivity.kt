@@ -8,6 +8,8 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,10 +25,12 @@ import androidx.compose.runtime.setValue
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.mirage.android.core.ConfigBackup
 import com.mirage.android.core.GeoManager
 import com.mirage.android.data.model.Node
 import com.mirage.android.data.repository.NodeRepository
 import com.mirage.android.ui.AppFilterActivity
+import com.mirage.android.ui.ConnectivityCheckDialog
 import com.mirage.android.ui.CoreManagerDialog
 import com.mirage.android.ui.GeoAssetActivity
 import com.mirage.android.ui.SettingsActions
@@ -41,8 +45,11 @@ import com.mirage.android.ui.viewmodel.HomeViewModel
 import com.mirage.android.ui.viewmodel.NodesViewModel
 import com.mirage.android.ui.viewmodel.RulesViewModel
 import com.mirage.android.ui.viewmodel.TrafficViewModel
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 主容器: 三页手势外壳（节点 ‹ 首页 › 设置）。
@@ -105,6 +112,74 @@ class MainActivity : AppCompatActivity() {
                 val msg = if (ok) getString(R.string.logs_saved) else getString(R.string.diag_export_failed, "I/O")
                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+
+    private val createBackupFileLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            lifecycleScope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val json = ConfigBackup.export(this@MainActivity)
+                        val out = contentResolver.openOutputStream(uri)
+                            ?: throw IOException("Cannot open output stream")
+                        out.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                    }
+                }
+                val msg = result.fold(
+                    onSuccess = { getString(R.string.backup_saved) },
+                    onFailure = { e -> getString(R.string.backup_save_failed, e.message ?: "I/O") },
+                )
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private val openBackupFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            lifecycleScope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        readLimitedTextFromUri(uri, ConfigBackup.MAX_BACKUP_BYTES)
+                    }
+                }
+                result.fold(
+                    onSuccess = { json ->
+                        SettingsActions.showRestoreConfirmForJson(this@MainActivity, json) { bumpSettings() }
+                    },
+                    onFailure = { e ->
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.restore_file_failed, e.message ?: "I/O"),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    },
+                )
+            }
+        }
+    }
+
+    private fun readLimitedTextFromUri(uri: Uri, maxBytes: Int): String {
+        val input = contentResolver.openInputStream(uri)
+            ?: throw IOException("Cannot open input stream")
+        return input.use { stream ->
+            val buffer = ByteArray(8192)
+            val out = ByteArrayOutputStream()
+            var total = 0
+            while (true) {
+                val n = stream.read(buffer)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("File exceeds ${maxBytes / (1024 * 1024)} MB limit")
+                }
+                out.write(buffer, 0, n)
+            }
+            out.toString(Charsets.UTF_8.name())
         }
     }
 
@@ -174,6 +249,7 @@ class MainActivity : AppCompatActivity() {
         val healthy by homeViewModel.upstreamHealthy.collectAsStateWithLifecycle()
         val nodes by nodesViewModel.nodes.collectAsStateWithLifecycle()
         val selected by homeViewModel.selectedNode.collectAsStateWithLifecycle()
+        val outbound by homeViewModel.outboundMode.collectAsStateWithLifecycle()
 
         HomePage(
             state = state,
@@ -182,6 +258,8 @@ class MainActivity : AppCompatActivity() {
             upstreamHealthy = healthy,
             nodes = nodes,
             selectedNode = selected,
+            outboundMode = outbound,
+            onSelectOutboundMode = { mode -> homeViewModel.setOutboundMode(mode) },
             onToggle = {
                 homeViewModel.toggleConnection(
                     onRequirePermission = { requestVpnPermissionAndConnect() },
@@ -210,12 +288,14 @@ class MainActivity : AppCompatActivity() {
             // key(revision): 摘要是同步读取, 必须随 revision 重算 (见字段注释)。
             val dnsSummary = remember(revision) { SettingsActions.dnsSummary(this) }
             val tunSummary = remember(revision) { SettingsActions.tunSummary(this) }
+            val batterySummary = remember(revision) { batteryOptSummary() }
 
             SettingsPage(
                 outboundMode = outbound,
                 dnsSummary = dnsSummary,
                 tunSummary = tunSummary,
                 poolSize = poolSize,
+                batterySummary = batterySummary,
                 onOpenRules = { onShowRulesChange(true) },
                 onOpenGeo = { startActivity(Intent(this, GeoAssetActivity::class.java)) },
                 onOpenPerApp = { startActivity(Intent(this, AppFilterActivity::class.java)) },
@@ -223,17 +303,55 @@ class MainActivity : AppCompatActivity() {
                 onOpenDns = { SettingsActions.showDns(this) { bumpSettings() } },
                 onOpenPool = { pickPoolSize() },
                 onOpenTun = { SettingsActions.showTun(this) { bumpSettings() } },
+                onOpenDiagnostics = { ConnectivityCheckDialog.show(this) },
+                onOpenBatteryOpt = { openBatteryOptimizationSettings() },
                 onOpenCore = { showCoreManager() },
                 onOpenVersion = { SettingsActions.showVersion(this) { showCoreManager() } },
                 onOpenLogs = { SettingsActions.showLogs(this) { createLogFileLauncher.launch(com.mirage.android.core.LogExporter.defaultLogFileName()) } },
-                onBackup = { SettingsActions.showBackup(this) },
-                onRestore = { SettingsActions.showRestore(this) { bumpSettings() } },
+                onBackup = {
+                    SettingsActions.showBackup(this) {
+                        createBackupFileLauncher.launch(ConfigBackup.defaultBackupFileName())
+                    }
+                },
+                onRestore = {
+                    SettingsActions.showRestore(
+                        activity = this,
+                        onPickFile = {
+                            openBackupFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        },
+                        onRestored = { bumpSettings() },
+                    )
+                },
             )
         }
     }
 
     private fun bumpSettings() {
         settingsRevision.intValue += 1
+    }
+
+    private fun batteryOptSummary(): String {
+        val pm = getSystemService(PowerManager::class.java)
+        val ignored = runCatching { pm?.isIgnoringBatteryOptimizations(packageName) == true }
+            .getOrDefault(false)
+        return getString(if (ignored) R.string.battery_opt_ignored else R.string.battery_opt_restricted)
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        val opened = runCatching {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null),
+                    )
+                )
+            }
+        }
     }
 
     private fun showCoreManager() {
@@ -319,6 +437,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         homeViewModel.checkCurrentState()
+        bumpSettings()
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -266,7 +266,7 @@ internal object SettingsActions {
         dialog.show()
     }
 
-    fun showBackup(activity: AppCompatActivity) {
+    fun showBackup(activity: AppCompatActivity, onSaveToFile: (() -> Unit)? = null) {
         val json = ConfigBackup.export(activity)
         val input = EditText(activity).apply {
             setText(json)
@@ -274,7 +274,7 @@ internal object SettingsActions {
             isSingleLine = false
             minLines = 8
         }
-        AlertDialog.Builder(activity)
+        val builder = AlertDialog.Builder(activity)
             .setTitle(R.string.backup_title)
             .setView(input)
             .setPositiveButton(R.string.copy) { _, _ ->
@@ -283,36 +283,105 @@ internal object SettingsActions {
                 Toast.makeText(activity, R.string.backup_copied, Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton(R.string.close, null)
-            .show()
+        if (onSaveToFile != null) {
+            builder.setNeutralButton(R.string.backup_save_file) { _, _ ->
+                onSaveToFile()
+            }
+        }
+        builder.show()
     }
 
-    fun showRestore(activity: AppCompatActivity, onRestored: () -> Unit = {}) {
+    fun showRestore(
+        activity: AppCompatActivity,
+        onPickFile: (() -> Unit)? = null,
+        onRestored: () -> Unit = {},
+    ) {
+        val density = activity.resources.displayMetrics.density
+        fun Int.dp(): Int = (this * density).toInt()
+
         val input = EditText(activity).apply {
             hint = activity.getString(R.string.restore_hint)
             setTextSize(12f)
             isSingleLine = false
             minLines = 8
         }
-        AlertDialog.Builder(activity)
+
+        var dialog: AlertDialog? = null
+        val contentView: View = if (onPickFile != null) {
+            val selectableBg = TypedValue().also {
+                activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, it, true)
+            }.resourceId
+            val pickButton = TextView(activity).apply {
+                text = activity.getString(R.string.restore_from_file)
+                textSize = 14f
+                gravity = Gravity.CENTER
+                isClickable = true
+                setBackgroundResource(selectableBg)
+                setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    bottomMargin = 8.dp()
+                }
+                setOnClickListener {
+                    dialog?.dismiss()
+                    onPickFile()
+                }
+            }
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(16.dp(), 12.dp(), 16.dp(), 4.dp())
+                addView(pickButton)
+                addView(input)
+            }
+        } else {
+            input
+        }
+
+        dialog = AlertDialog.Builder(activity)
             .setTitle(R.string.restore_title)
-            .setView(input)
+            .setView(contentView)
             .setPositiveButton(R.string.restore_merge) { _, _ ->
-                doRestore(activity, input, overwrite = false, onRestored = onRestored)
+                doRestoreJson(activity, input.text.toString(), overwrite = false, onRestored = onRestored)
             }
             .setNeutralButton(R.string.restore_overwrite) { _, _ ->
-                doRestore(activity, input, overwrite = true, onRestored = onRestored)
+                doRestoreJson(activity, input.text.toString(), overwrite = true, onRestored = onRestored)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        dialog.show()
+    }
+
+    fun showRestoreConfirmForJson(
+        activity: AppCompatActivity,
+        json: String,
+        onRestored: () -> Unit = {},
+    ) {
+        if (json.trim().isEmpty()) {
+            Toast.makeText(activity, R.string.content_empty, Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(activity)
+            .setTitle(R.string.restore_file_confirm_title)
+            .setMessage(R.string.restore_file_confirm_msg)
+            .setPositiveButton(R.string.restore_merge) { _, _ ->
+                doRestoreJson(activity, json, overwrite = false, onRestored = onRestored)
+            }
+            .setNeutralButton(R.string.restore_overwrite) { _, _ ->
+                doRestoreJson(activity, json, overwrite = true, onRestored = onRestored)
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
     }
 
-    private fun doRestore(
+    private fun doRestoreJson(
         activity: AppCompatActivity,
-        input: EditText,
+        rawJson: String,
         overwrite: Boolean,
         onRestored: () -> Unit,
     ) {
-        val json = input.text.toString().trim()
+        val json = rawJson.trim()
         if (json.isEmpty()) {
             Toast.makeText(activity, R.string.content_empty, Toast.LENGTH_SHORT).show()
             return
@@ -320,7 +389,11 @@ internal object SettingsActions {
         runCatching {
             val (nodes, rules) = ConfigBackup.import(activity, json, overwrite = overwrite)
             NodeRepository.getInstance(activity).reload()
-            RuleRepository.getInstance(activity).reload()
+            val ruleRepo = RuleRepository.getInstance(activity)
+            ruleRepo.reload()
+            if (CoreController.isRunning()) {
+                ruleRepo.applyRules()
+            }
             onRestored()
             val msg = if (overwrite) R.string.restore_overwritten else R.string.restore_merged
             Toast.makeText(activity, activity.getString(msg, nodes, rules), Toast.LENGTH_LONG).show()

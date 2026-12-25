@@ -104,4 +104,73 @@ class NodesViewModel(application: Application) : AndroidViewModel(application) {
         }
         return extracted.size
     }
+
+    /**
+     * 按延迟重排节点列表并持久化，同时按 URI 精确追踪当前选中节点的新下标。
+     * 返回 true 表示列表非空（已排序或本来即有序）。
+     */
+    fun sortByLatency(): Boolean {
+        val current = nodes.value
+        if (current.isEmpty()) return false
+        val (sorted, newSelected) = sortNodesPreservingSelection(current, selectedIndex.value)
+        val changed = sorted.indices.any { current[it].uri != sorted[it].uri } ||
+            newSelected != selectedIndex.value
+        if (changed) {
+            nodeRepo.reorderNodes(sorted, newSelected)
+        }
+        return true
+    }
+
+    companion object {
+        /**
+         * 纯 JVM 延迟排序规则:
+         * 1. 可达节点 (`testError == null && latencyMs != null && latencyMs >= 0`): 按 `latencyMs` 升序，
+         *    同延迟下完整协议握手 (`latencyTcpOnly == false`) 优先于仅 TCP 测速；
+         * 2. 未测速节点 (`testError == null && latencyMs == null`): 排在可达之后，保持原相对顺序；
+         * 3. 不可达节点 (`testError != null` 或负数延迟): 排在末尾，保持原相对顺序。
+         */
+        fun sortNodesByLatency(nodes: List<Node>): List<Node> {
+            if (nodes.size <= 1) return nodes
+            return nodes.sortedWith(
+                compareBy<Node>(
+                    { node ->
+                        when {
+                            node.testError != null || (node.latencyMs != null && node.latencyMs < 0L) -> 2
+                            node.latencyMs != null -> 0
+                            else -> 1
+                        }
+                    },
+                    { node ->
+                        if (node.testError == null && node.latencyMs != null && node.latencyMs >= 0L) {
+                            node.latencyMs
+                        } else {
+                            Long.MAX_VALUE
+                        }
+                    },
+                    { node ->
+                        if (node.testError == null && node.latencyMs != null && node.latencyMs >= 0L) {
+                            if (node.latencyTcpOnly) 1 else 0
+                        } else {
+                            0
+                        }
+                    },
+                ),
+            )
+        }
+
+        /** 排序并按原选中节点的 URI 计算排序后的新选中下标 (无选中返回 -1)。 */
+        fun sortNodesPreservingSelection(
+            nodes: List<Node>,
+            selectedIndex: Int,
+        ): Pair<List<Node>, Int> {
+            val selectedUri = nodes.getOrNull(selectedIndex)?.uri
+            val sorted = sortNodesByLatency(nodes)
+            val newSelected = if (selectedUri != null) {
+                sorted.indexOfFirst { it.uri == selectedUri }
+            } else {
+                -1
+            }
+            return sorted to newSelected
+        }
+    }
 }

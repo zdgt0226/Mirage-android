@@ -483,4 +483,55 @@
     <string name="status_upstream_down">Tunnel up, upstream unreachable</string>
     <string name="status_upstream_down_hint">Handshake with the node is failing, so traffic cannot be forwarded. Switch nodes or check the server.</string>
     <string name="node_latency_tcp_fmt">TCP %1$dms</string>
+    <!-- Notification and Quick Settings tile -->
+    <string name="notif_channel_name">Mirage VPN Status</string>
+    <string name="notif_channel_desc">Mirage VPN status, traffic monitor and quick disconnect</string>
+    <string name="notif_title_connecting">Mirage Connecting…</string>
+    <string name="notif_title_connected">Mirage Connected</string>
+    <string name="notif_title_connected_detail">Mirage · %1$s (%2$s)</string>
+    <string name="notif_text_connecting">Establishing tunnel</string>
+    <string name="notif_text_connected">Traffic routed via Mirage tunnel</string>
+    <string name="notif_action_disconnect">Disconnect</string>
+    <string name="tile_subtitle_disconnected">Disconnected</string>
+    <string name="tile_subtitle_connected">Connected</string>
+    <string name="mode_short_rule">Rule</string>
+    <string name="mode_short_global">Global</string>
+    <string name="mode_short_direct">Direct</string>
+    <!-- Config backup SAF file export/import -->
+    <string name="backup_save_file">Save File</string>
+    <string name="backup_saved">Config saved to file</string>
+    <string name="backup_save_failed">Failed to save config: %1$s</string>
+    <string name="restore_from_file">Import File</string>
+    <string name="restore_file_failed">Failed to read config file: %1$s</string>
+    <string name="restore_file_confirm_title">Import Config File</string>
+    <string name="restore_file_confirm_msg">Config file loaded. Merge with or overwrite existing config?</string>
+    <!-- Connectivity check and battery optimization -->
+    <string name="diag_check_title">Connectivity Check</string>
+    <string name="diag_check_summary">Network · Direct DNS · Node Handshake · Core</string>
+    <string name="diag_step_network">Physical Network</string>
+    <string name="diag_step_dns">Direct DNS</string>
+    <string name="diag_step_node">Active Node Handshake</string>
+    <string name="diag_step_core">Active Core Status</string>
+    <string name="diag_checking">Checking…</string>
+    <string name="diag_rerun">Re-run</string>
+    <string name="diag_net_ok">%1$s (Validated)</string>
+    <string name="diag_net_unvalidated">%1$s (Unvalidated)</string>
+    <string name="diag_net_none">No active physical network</string>
+    <string name="diag_dns_ok">%1$s responded in %2$dms</string>
+    <string name="diag_dns_fail">%1$s lookup failed or timed out</string>
+    <string name="diag_node_ok">%1$s handshake %2$dms</string>
+    <string name="diag_node_fail">%1$s unreachable or handshake failed</string>
+    <string name="diag_node_none">No node selected</string>
+    <string name="diag_core_builtin">Built-in Core (%1$s)</string>
+    <string name="diag_core_custom_warn">Custom core: %1$s (non-builtin)</string>
+    <string name="battery_opt_title">Battery Optimization</string>
+    <string name="battery_opt_ignored">Unrestricted (recommended)</string>
+    <string name="battery_opt_restricted">Restricted · Tap to exempt</string>
+    <!-- Nodes latency sort and QR share -->
+    <string name="nodes_sort_latency">Sort by Latency</string>
+    <string name="nodes_sorted_by_latency">Sorted by latency</string>
+    <string name="node_menu_qr">Share QR Code</string>
+    <string name="node_qr_title">Node QR Code</string>
+    <string name="node_qr_hint">Scan on another device or copy link</string>
+    <string name="node_qr_too_long">Node URI is too long for QR code; copy link instead</string>
 </resources>

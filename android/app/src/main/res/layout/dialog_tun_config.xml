@@ -76,7 +76,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipMtu1400"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_mtu_1400"
@@ -84,7 +84,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipMtu1420"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_mtu_1420"
@@ -92,7 +92,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipMtu1500"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_mtu_1500"
@@ -100,7 +100,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipMtu1280"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_mtu_1280"
@@ -110,7 +110,7 @@
 
         <com.google.android.material.textfield.TextInputLayout
             android:id="@+id/tilMtu"
-            style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox.Dense"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
@@ -158,7 +158,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipIdle120"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_idle_120"
@@ -166,7 +166,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipIdle300"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_idle_300"
@@ -174,7 +174,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipIdle600"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_idle_600"
@@ -182,7 +182,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipIdle1800"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_idle_1800"
@@ -192,7 +192,7 @@
 
         <com.google.android.material.textfield.TextInputLayout
             android:id="@+id/tilTcpIdle"
-            style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox.Dense"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
@@ -232,7 +232,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipBatch16"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_batch_16"
@@ -240,7 +240,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipBatch32"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_batch_32"
@@ -248,7 +248,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipBatch64"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/tun_batch_64"

@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 深色模式覆盖: 系统栏前景改为浅色图标 (windowLight*Bars=false)。
-         兜底 AppFilterActivity / GeoAssetActivity 等纯 XML 页面 —— Compose 侧
-         由 MainActivity 按 uiMode 计算 isAppearanceLight*Bars, 两侧同源。 -->
+    <!-- 深色模式覆盖: 系统栏浅色图标 + 亮蓝主色上的深墨水前景 (对齐 MirageDarkColors.onBlue)。
+         AlertDialog / M3 容器表面自动由 values-night/colors.xml 的深蓝黑表面色 (#152430) 驱动。 -->
     <style name="Theme.Mirage" parent="Base.Theme.Mirage">
+        <item name="colorOnPrimary">#0B1720</item>
+        <item name="colorOnSecondary">#0B1720</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
     </style>

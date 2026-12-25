@@ -484,4 +484,55 @@
     <string name="status_upstream_down">隧道已建立，但上游不可用</string>
     <string name="status_upstream_down_hint">节点握手失败，流量无法转发。请换节点或检查服务端。</string>
     <string name="node_latency_tcp_fmt">TCP %1$dms</string>
+    <!-- 通知栏与快捷磁贴 -->
+    <string name="notif_channel_name">Mirage VPN 运行状态</string>
+    <string name="notif_channel_desc">Mirage VPN 运行状态、流量监控与快捷断开</string>
+    <string name="notif_title_connecting">Mirage 正在连接…</string>
+    <string name="notif_title_connected">Mirage 已连接</string>
+    <string name="notif_title_connected_detail">Mirage · %1$s (%2$s)</string>
+    <string name="notif_text_connecting">正在建立隧道</string>
+    <string name="notif_text_connected">流量经 Mirage 隧道转发</string>
+    <string name="notif_action_disconnect">断开连接</string>
+    <string name="tile_subtitle_disconnected">未连接</string>
+    <string name="tile_subtitle_connected">已连接</string>
+    <string name="mode_short_rule">规则</string>
+    <string name="mode_short_global">全局</string>
+    <string name="mode_short_direct">直连</string>
+    <!-- 配置备份 SAF 文件导出/导入 -->
+    <string name="backup_save_file">保存文件</string>
+    <string name="backup_saved">配置已保存到文件</string>
+    <string name="backup_save_failed">保存配置失败: %1$s</string>
+    <string name="restore_from_file">从文件导入</string>
+    <string name="restore_file_failed">读取配置文件失败: %1$s</string>
+    <string name="restore_file_confirm_title">导入配置文件</string>
+    <string name="restore_file_confirm_msg">已读取配置文件，请选择合并还是覆盖现有配置？</string>
+    <!-- 连通性自检与后台省电优化 -->
+    <string name="diag_check_title">连通性自检</string>
+    <string name="diag_check_summary">物理网络 · 直连 DNS · 节点握手 · 运行内核</string>
+    <string name="diag_step_network">底层物理网络</string>
+    <string name="diag_step_dns">国内直连 DNS</string>
+    <string name="diag_step_node">当前代理节点握手</string>
+    <string name="diag_step_core">运行内核状态</string>
+    <string name="diag_checking">检测中…</string>
+    <string name="diag_rerun">重新检测</string>
+    <string name="diag_net_ok">%1$s（已验证）</string>
+    <string name="diag_net_unvalidated">%1$s（未验证连通性）</string>
+    <string name="diag_net_none">未检测到可用物理公网</string>
+    <string name="diag_dns_ok">%1$s 响应 %2$dms</string>
+    <string name="diag_dns_fail">%1$s 解析超时或失败</string>
+    <string name="diag_node_ok">%1$s 握手 %2$dms</string>
+    <string name="diag_node_fail">%1$s 不可达或握手失败</string>
+    <string name="diag_node_none">未选择节点</string>
+    <string name="diag_core_builtin">内置默认内核 (%1$s)</string>
+    <string name="diag_core_custom_warn">自定义内核: %1$s（注意非内置核）</string>
+    <string name="battery_opt_title">后台省电优化</string>
+    <string name="battery_opt_ignored">已放行（推荐，防夜间被杀进程）</string>
+    <string name="battery_opt_restricted">受系统省电限制 · 点此前往放行</string>
+    <!-- 节点延迟排序与二维码分享 -->
+    <string name="nodes_sort_latency">按延迟排序</string>
+    <string name="nodes_sorted_by_latency">已按延迟从低到高排序</string>
+    <string name="node_menu_qr">二维码分享</string>
+    <string name="node_qr_title">节点二维码</string>
+    <string name="node_qr_hint">使用其他设备扫描或复制链接导入</string>
+    <string name="node_qr_too_long">节点链接过长，无法生成二维码，请直接复制链接</string>
 </resources>

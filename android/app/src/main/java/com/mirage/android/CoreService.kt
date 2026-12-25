@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -20,6 +21,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import com.mirage.android.core.GeoManager
 import com.mirage.android.core.ICoreCallback
@@ -194,6 +196,119 @@ class CoreService : VpnService() {
     }
 
     /**
+     * 启动 Intent 中显式携带的参数快照 (与 android.content.Intent 解耦，便于纯 JVM 单测)。
+     * 字段为 null 表示 Intent 未携带该 extra。
+     */
+    internal data class StartExtras(
+        val action: String? = null,
+        val uri: String? = null,
+        val poolSize: Int? = null,
+        val bypassLan: Boolean? = null,
+        val ipv6Enabled: Boolean? = null,
+        val mtu: Int? = null,
+        val appFilterJson: String? = null,
+        val directDns: String? = null,
+        val remoteDns: String? = null,
+        val blockQuic: Boolean? = null,
+        val udpMux: Boolean? = null,
+        val autoReconnect: Boolean? = null,
+        val checkIntervalSec: Int? = null,
+        val failoverMode: String? = null,
+        val nodesJson: String? = null,
+        val outboundMode: Int? = null,
+        val rulesJson: String? = null,
+    )
+
+    /**
+     * Always-On VPN 与显式启动 Intent 的配置水合器 (纯逻辑 / JVM 可单测)。
+     *
+     * 系统拉起 Always-On VPN 时仅发送 `action = VpnService.SERVICE_INTERFACE` 且不附带任何 extra；
+     * 若直接沿用 [ServiceConfig] 默认值，用户的 MTU / Bypass LAN / IPv6 / DNS / 分流规则 /
+     * 分应用代理 / 出站模式 / 故障切换设置将全部静默丢失。
+     */
+    internal object StartConfigHydrator {
+
+        /** 等价于 [VpnService.SERVICE_INTERFACE]，常量形式避免 JVM 单测触碰 Android Stub。 */
+        const val ALWAYS_ON_ACTION = "android.net.VpnService"
+
+        /**
+         * 判断本次启动是否需要从持久化 Store 水合缺失配置。
+         *
+         * 以下任一条件成立即触发水合（排除 STOP / RELOAD 控制指令）:
+         * 1. 系统 Always-On VPN 启动 (`action == VpnService.SERVICE_INTERFACE`);
+         * 2. 未携带有效 `"uri"` extra 的启动 Intent。
+         */
+        fun needsHydration(extras: StartExtras): Boolean {
+            if (extras.action == ACTION_STOP || extras.action == ACTION_RELOAD_CORE_PROCESS) {
+                return false
+            }
+            return extras.action == ALWAYS_ON_ACTION || extras.uri.isNullOrBlank()
+        }
+
+        /**
+         * 合并当前内存配置 [current]、启动参数 [extras] 与持久化快照 [persisted]。
+         *
+         * - 当 [needsHydration] 为 true 且提供 [persisted] 时，以 [persisted] 作为基线，
+         *   再叠加 [extras] 中显式传入的非空字段；
+         * - 常规显式启动时以 [current] 为基线（保留 AIDL 预推送的节点表等状态），
+         *   用 [extras] 中显式字段覆盖。
+         */
+        fun resolve(
+            current: ServiceConfig,
+            extras: StartExtras,
+            persisted: ServiceConfig? = null,
+        ): ServiceConfig {
+            val hydrate = needsHydration(extras)
+            val base = if (hydrate && persisted != null) persisted else current
+
+            val uri = extras.uri?.takeIf { it.isNotBlank() } ?: base.uri
+            val poolSize = extras.poolSize?.takeIf { it > 0 } ?: base.poolSize
+            val bypassLan = extras.bypassLan ?: base.bypassLan
+            val ipv6Enabled = extras.ipv6Enabled ?: base.ipv6Enabled
+            val mtu = extras.mtu?.takeIf { it in 1280..1500 } ?: base.mtu
+            val blockQuic = extras.blockQuic ?: base.blockQuic
+            val udpMux = extras.udpMux ?: base.udpMux
+            val autoReconnect = extras.autoReconnect ?: base.autoReconnect
+            val checkIntervalSec = (extras.checkIntervalSec ?: base.checkIntervalSec).coerceAtLeast(5)
+            val failoverMode = extras.failoverMode?.takeIf { it.isNotBlank() } ?: base.failoverMode
+            val directDns = extras.directDns?.takeIf { it.isNotBlank() } ?: base.directDns
+            val remoteDns = extras.remoteDns?.takeIf { it.isNotBlank() } ?: base.remoteDns
+            val outboundMode = extras.outboundMode ?: base.outboundMode
+            val appFilterConfig = if (!extras.appFilterJson.isNullOrBlank()) {
+                com.mirage.android.core.AppFilterStore.fromJson(extras.appFilterJson)
+            } else {
+                base.appFilterConfig
+            }
+            val nodes = when {
+                !extras.nodesJson.isNullOrBlank() -> NodeStore.parseNodesJson(extras.nodesJson)
+                base.nodes.isNotEmpty() -> base.nodes
+                persisted != null && persisted.nodes.isNotEmpty() -> persisted.nodes
+                else -> current.nodes
+            }
+            val rulesJson = extras.rulesJson?.takeIf { it.isNotBlank() } ?: base.rulesJson
+
+            return ServiceConfig(
+                uri = uri,
+                poolSize = poolSize,
+                bypassLan = bypassLan,
+                ipv6Enabled = ipv6Enabled,
+                mtu = mtu,
+                appFilterConfig = appFilterConfig,
+                directDns = directDns,
+                remoteDns = remoteDns,
+                blockQuic = blockQuic,
+                udpMux = udpMux,
+                autoReconnect = autoReconnect,
+                checkIntervalSec = checkIntervalSec,
+                failoverMode = failoverMode,
+                nodes = nodes,
+                outboundMode = outboundMode,
+                rulesJson = rulesJson,
+            )
+        }
+    }
+
+    /**
      * 原生库调用保护包装:
      * 检查 [NativeLoader.isLoaded]，未加载时短路返回安全默认值 [default]，绝不触发 [MirageNative] 调用。
      */
@@ -259,6 +374,10 @@ class CoreService : VpnService() {
     private var logJob: Job? = null
     private var notifJob: Job? = null
     private var trafficJob: Job? = null
+    @Volatile
+    private var lastNotifText: String? = null
+    @Volatile
+    private var notifChannelReady: Boolean = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     /**
@@ -291,6 +410,34 @@ class CoreService : VpnService() {
     private val netLock = Any()
 
     /**
+     * 查找当前可用的物理公网出口 (排除 VPN 虚拟网卡与受限 APN)。
+     *
+     * 优先取 `cm.activeNetwork` (在 `builder.establish()` 之前调用时它就是系统首选物理网);
+     * 若 `activeNetwork` 已切为 VPN (如 failover 复用 `tunFd`) 或暂为空, 回落扫描
+     * `cm.allNetworks` 并优先选择已通过连通性校验 (`NET_CAPABILITY_VALIDATED`) 的物理网。
+     */
+    @Suppress("DEPRECATION")
+    private fun findPhysicalInternetNetwork(cm: ConnectivityManager?): Network? {
+        if (cm == null) return null
+        val active = cm.activeNetwork
+        if (active != null && isPhysicalInternet(cm, active)) {
+            return active
+        }
+        var fallback: Network? = null
+        for (net in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (!isPhysicalInternet(cm, net, caps)) continue
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                return net
+            }
+            if (fallback == null) {
+                fallback = net
+            }
+        }
+        return fallback
+    }
+
+    /**
      * 原子切换底层物理网络。
      * 严格同步 currentPhysicalNetwork、Rust 侧 ACTIVE_NET_HANDLE、以及 VpnService 底层网络映射。
      */
@@ -298,6 +445,10 @@ class CoreService : VpnService() {
         if (n == currentPhysicalNetwork) return
         val old = currentPhysicalNetwork
         currentPhysicalNetwork = n
+        if (n != null) {
+            physicalNetworks.remove(n)
+            physicalNetworks.add(n)
+        }
         LogStore.append("[core] 底层物理网络切换: $old -> $n (handle=${n?.networkHandle ?: 0L})")
         // 网络回调可能在任何一次 start 之前触发, 此时原生库尚未装载:
         // 直接调用会连抛三次 UnsatisfiedLinkError, 虽被 runCatching 兜住但会污染日志。
@@ -305,17 +456,21 @@ class CoreService : VpnService() {
             LogStore.append("[core] 原生库未装载, 跳过本次网络变更的内核转发")
         } else {
             runCatching { MirageNative.setActiveNetwork(n?.networkHandle ?: 0L) }
-            runCatching { MirageNative.flushPool() }
-            // 切网时同步清理直连/负 DNS 缓存: 旧网络的解析结果与负响应不得被新网络
-            // 复用 (Wi-Fi ↔ 蜂窝切换), 与内核侧 DNS_CACHE_GEN 代次机制形成闭环。
-            runCatching { MirageNative.clearDnsCache() }
+            // 仅在引擎已运行状态下发生真实网络切换时才冲刷预热池与 DNS 缓存;
+            // 启动前预绑定物理网 (MirageNative.start 尚未调用) 时不做无谓清理。
+            if (isRunningInternal()) {
+                runCatching { MirageNative.flushPool() }
+                // 切网时同步清理直连/负 DNS 缓存: 旧网络的解析结果与负响应不得被新网络
+                // 复用 (Wi-Fi ↔ 蜂窝切换), 与内核侧 DNS_CACHE_GEN 代次机制形成闭环。
+                runCatching { MirageNative.clearDnsCache() }
+            }
             // 下沉方案 P1: 转发给内核。P2 据此区分「节点不可达」与「全网不可达」。
             runCatching { MirageNative.onNetworkChanged(n?.networkHandle ?: 0L, n != null) }
                 .onFailure { e ->
                     LogStore.append("[core] 网络变更转发内核异常: ${e::class.java.simpleName}: ${e.message}")
                 }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && tunFd != null) {
             runCatching { setUnderlyingNetworks(n?.let { arrayOf(it) }) }
         }
     }
@@ -449,45 +604,17 @@ class CoreService : VpnService() {
             return START_NOT_STICKY
         }
 
+        val extras = extractStartExtras(intent)
+        val persisted = if (StartConfigHydrator.needsHydration(extras)) {
+            log("[core] 检测到 Always-On / 缺省参数启动，从持久化存储水合完整配置")
+            loadPersistedServiceConfig(this)
+        } else {
+            null
+        }
+
         // 在 stateLock 下读取旧快照并原子替换，避免与 Binder 线程并发的 updateNodes 产生丢更新竞态
         updateConfig { cfg ->
-            val uri = intent.getStringExtra("uri") ?: cfg.uri
-            val poolSize = intent.getIntExtra("pool_size", cfg.poolSize)
-            val bypassLan = if (intent.hasExtra("bypass_lan")) intent.getBooleanExtra("bypass_lan", false) else cfg.bypassLan
-            val ipv6 = if (intent.hasExtra("enable_ipv6")) intent.getBooleanExtra("enable_ipv6", false) else cfg.ipv6Enabled
-            val mtu = if (intent.hasExtra("mtu")) intent.getIntExtra("mtu", 1500) else cfg.mtu
-            val blockQuic = if (intent.hasExtra("block_quic")) intent.getBooleanExtra("block_quic", true) else cfg.blockQuic
-            val udpMux = if (intent.hasExtra("udp_mux")) intent.getBooleanExtra("udp_mux", true) else cfg.udpMux
-            val autoReconnect = if (intent.hasExtra("auto_reconnect")) intent.getBooleanExtra("auto_reconnect", true) else cfg.autoReconnect
-            val checkInterval = if (intent.hasExtra("check_interval")) intent.getIntExtra("check_interval", 15) else cfg.checkIntervalSec
-            val failoverMode = intent.getStringExtra("failover_mode") ?: cfg.failoverMode
-            val directDns = intent.getStringExtra("direct_dns") ?: cfg.directDns
-            val remoteDns = intent.getStringExtra("remote_dns") ?: cfg.remoteDns
-            val outboundMode = if (intent.hasExtra("outbound_mode")) intent.getIntExtra("outbound_mode", 0) else cfg.outboundMode
-            val appFilterJson = intent.getStringExtra("app_filter_json")
-            val appFilterConfig = if (!appFilterJson.isNullOrBlank()) com.mirage.android.core.AppFilterStore.fromJson(appFilterJson) else cfg.appFilterConfig
-            val nodesJson = intent.getStringExtra("nodes_json")
-            val nodes = if (!nodesJson.isNullOrBlank()) NodeStore.parseNodesJson(nodesJson) else cfg.nodes
-            val rulesJson = intent.getStringExtra("rules_json")?.takeIf { it.isNotBlank() } ?: cfg.rulesJson
-
-            ServiceConfig(
-                uri = uri,
-                poolSize = poolSize,
-                bypassLan = bypassLan,
-                ipv6Enabled = ipv6,
-                mtu = mtu,
-                appFilterConfig = appFilterConfig,
-                directDns = directDns,
-                remoteDns = remoteDns,
-                blockQuic = blockQuic,
-                udpMux = udpMux,
-                autoReconnect = autoReconnect,
-                checkIntervalSec = checkInterval,
-                failoverMode = failoverMode,
-                nodes = nodes,
-                outboundMode = outboundMode,
-                rulesJson = rulesJson,
-            )
+            StartConfigHydrator.resolve(current = cfg, extras = extras, persisted = persisted)
         }
         val startCfg = serviceConfig
 
@@ -511,12 +638,14 @@ class CoreService : VpnService() {
             return START_NOT_STICKY
         }
         // 隧道就绪后才把通知改成「已连接」
-        updateNotif("流量经 Mirage 隧道转发")
+        updateNotif(getString(R.string.notif_text_connected))
         return START_NOT_STICKY
     }
 
     /** 启动失败的统一收尾: 撤掉前台通知并终止服务, 不留「已连接」假象。 */
     private fun failAndStop(startId: Int) {
+        clearActiveSentinel()
+        lastNotifText = null
         synchronized(stateLock) {
             if (serviceState != ServiceState.Stopping) {
                 serviceState = ServiceState.Stopped
@@ -608,10 +737,14 @@ class CoreService : VpnService() {
             // screenReceiver 与两个 NetworkCallback。而 startLocked 在 MirageNative.start
             // 失败之前就已经把它们注册进系统了 —— UI 进程持 BIND_AUTO_CREATE,
             // 服务组件不会走 onDestroy, 那些回调会永久驻留并继续向已停止的内核转发事件。
+            clearActiveSentinel()
+            lastNotifText = null
             cancelAllJobs()
             runCatching { MirageNative.stop() }
             tunFd?.let { runCatching { it.close() } }
             tunFd = null
+        } else {
+            writeActiveSentinel()
         }
         notifyState()
         return rc
@@ -634,6 +767,58 @@ class CoreService : VpnService() {
         if (VpnService.prepare(this) != null) {
             log("[core] VPN 未授权")
             return -2
+        }
+
+        // 原生库未装载时在建 TUN 之前直接退出, 避免无意义拉起 tun0 造成短暂断网黑洞。
+        if (!NativeLoader.isLoaded()) {
+            log("[core] 内核启动失败: 原生动态库未加载")
+            notifyState()
+            return -1
+        }
+
+        // ★ 关键时序: 必须在 builder.establish() 之前完成物理网络探测 + Geo/规则/DNS/节点预注入。
+        // 原先 establish() 在最前:
+        //  1) Android 10–16 上 establish() 返回后 activeNetwork 可能已切为 VPN, 导致
+        //     isPhysicalInternet() 失败、ACTIVE_NET_HANDLE 停在 0 (OneUI/HyperOS/5G 首波直连丢包);
+        //  2) 紧接着同步解析数 MB 的 geosite.dat/geoip.dat 耗时 0.5–2.5s, 期间 tun0 已接管全机流量
+        //     却无人读取, 国内 App 首波 DNS/图片请求直接超时报网络异常;
+        //  3) 后续 NetworkCallback 延迟回调才首次触发 switchTo(), 又顺带 flushPool + clearDnsCache,
+        //     造成二次抖动后「过一段时间才恢复正常」。
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val physical = findPhysicalInternetNetwork(cm)
+            if (physical != null) {
+                switchTo(physical)
+            }
+        }
+
+        // 注入规则、Geo 文件与 DNS 配置 (全部在 tun0 接管流量之前完成)
+        runCatching { GeoManager.loadGeoFilesToNative(this) }
+        runCatching {
+            val rulesJson = serviceConfig.rulesJson.ifBlank { RuleStore.toJson(this) }
+            MirageNative.setRules(rulesJson)
+        }
+        runCatching { MirageNative.setOutboundMode(serviceConfig.outboundMode) }
+        runCatching { MirageNative.setDnsServers(serviceConfig.directDns, serviceConfig.remoteDns) }
+        runCatching { MirageNative.setBlockQuic(serviceConfig.blockQuic) }
+        runCatching { MirageNative.setUdpMux(serviceConfig.udpMux) }
+        // 下沉方案 P1: 节点全表必须在这里补发一次。
+        // AIDL updateNodes 可能在任何 start 之前到达, 那时原生库尚未装载而被守卫短路,
+        // 若不在此补发, 内核会一直拿不到候选节点, 看门狗将永远「无可切换节点」。
+        // 若 serviceConfig.nodes 已由 UI 进程推送，则优先使用最新内存快照，避免被 :core 陈旧的 SharedPreferences 覆盖。
+        runCatching {
+            val currentNodes = serviceConfig.nodes
+            val nodesJson = if (currentNodes.isNotEmpty()) {
+                NodeStore.toJson(currentNodes)
+            } else {
+                val fallbackJson = NodeStore.getNodesJson(this)
+                updateConfig { it.copy(nodes = NodeStore.parseNodesJson(fallbackJson)) }
+                fallbackJson
+            }
+            val ok = MirageNative.setNodeList(nodesJson)
+            LogStore.append("[core] 启动前补发节点全表: ok=$ok count=${serviceConfig.nodes.size}")
+        }.onFailure { e ->
+            LogStore.append("[core] 启动前补发节点全表异常: ${e::class.java.simpleName}: ${e.message}")
         }
 
         val mtu = if (serviceConfig.mtu in 1280..1500) serviceConfig.mtu else TunConfigStore.getMtu(this)
@@ -740,60 +925,14 @@ class CoreService : VpnService() {
             tunFd = null
             return -5
         }
+        // TUN 刚建好立刻把预探测到的物理网设成底层网络 (API 28+), 避免首个包走未绑定状态
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            currentPhysicalNetwork?.let { phys ->
+                runCatching { setUnderlyingNetworks(arrayOf(phys)) }
+            }
+        }
         // TUN 已建立但内核尚未启动, 仍处于连接中
         startForegroundCompat(connected = false)
-
-        // 显式绑定底层物理网络 (解决 Xiaomi HyperOS / Samsung OneUI / 5G 防火墙静默丢包与内核 eBPF 穿透)
-        runCatching {
-            val cm = getSystemService(ConnectivityManager::class.java)
-            val active = cm?.activeNetwork
-            val physical = if (active != null && isPhysicalInternet(cm, active)) {
-                active
-            } else {
-                null
-            }
-            if (physical != null) {
-                switchTo(physical)
-            }
-        }
-
-        // 原生库未装载时提前退出: 否则下面整块注入会连抛十余次 UnsatisfiedLinkError。
-        if (!NativeLoader.isLoaded()) {
-            log("[core] 内核启动失败: 原生动态库未加载")
-            runCatching { fd.close() }
-            tunFd = null
-            notifyState()
-            return -1
-        }
-
-        // 注入规则、Geo 文件与 DNS 配置 (修复 M5: 自主完成全量注入，杜绝冷启动 AIDL 竞态)
-        runCatching { GeoManager.loadGeoFilesToNative(this) }
-        runCatching {
-            val rulesJson = serviceConfig.rulesJson.ifBlank { RuleStore.toJson(this) }
-            MirageNative.setRules(rulesJson)
-        }
-        runCatching { MirageNative.setOutboundMode(serviceConfig.outboundMode) }
-        runCatching { MirageNative.setDnsServers(serviceConfig.directDns, serviceConfig.remoteDns) }
-        runCatching { MirageNative.setBlockQuic(serviceConfig.blockQuic) }
-        runCatching { MirageNative.setUdpMux(serviceConfig.udpMux) }
-        // 下沉方案 P1: 节点全表必须在这里补发一次。
-        // AIDL updateNodes 可能在任何 start 之前到达, 那时原生库尚未装载而被守卫短路,
-        // 若不在此补发, 内核会一直拿不到候选节点, 看门狗将永远「无可切换节点」。
-        // 若 serviceConfig.nodes 已由 UI 进程推送，则优先使用最新内存快照，避免被 :core 陈旧的 SharedPreferences 覆盖。
-        runCatching {
-            val currentNodes = serviceConfig.nodes
-            val nodesJson = if (currentNodes.isNotEmpty()) {
-                NodeStore.toJson(currentNodes)
-            } else {
-                val fallbackJson = NodeStore.getNodesJson(this)
-                updateConfig { it.copy(nodes = NodeStore.parseNodesJson(fallbackJson)) }
-                fallbackJson
-            }
-            val ok = MirageNative.setNodeList(nodesJson)
-            LogStore.append("[core] 启动前补发节点全表: ok=$ok count=${serviceConfig.nodes.size}")
-        }.onFailure { e ->
-            LogStore.append("[core] 启动前补发节点全表异常: ${e::class.java.simpleName}: ${e.message}")
-        }
 
         val poolSize = if (poolSizeOverride > 0) {
             poolSizeOverride
@@ -823,6 +962,7 @@ class CoreService : VpnService() {
             }
         }
 
+        writeActiveSentinel()
         notifyState()
         runCatching { sendBroadcast(Intent(ACTION_VPN_STARTED).setPackage(packageName)) }
 
@@ -999,13 +1139,14 @@ class CoreService : VpnService() {
         }
         // 通知栏流量 (节流刷新，无变化不重绘)
         notifJob = scope.launch {
-            var last = ""
+            var lastKey = ""
             while (isActive) {
                 runCatching {
                     val st = MirageNative.getStats()
                     if (st.size >= 7) {
                         val t = "↑ ${fmtRate(st[2])}  ↓ ${fmtRate(st[3])}  ·  ${fmtBytes(st[0])}/${fmtBytes(st[1])}"
-                        if (t != last) { last = t; updateNotif(t) }
+                        val key = "${buildConnectedNotifTitle()}|$t"
+                        if (key != lastKey) { lastKey = key; updateNotif(t) }
                     }
                 }
                 delay(4000)
@@ -1084,6 +1225,11 @@ class CoreService : VpnService() {
         // 必须同步: startLocked 在没有 uriOverride 时正是取 serviceConfig.uri 建连。
         // 不更新的话, 下一次重启 (无论来自内核请求还是用户) 都会回到刚被判死的节点。
         updateConfig { it.copy(uri = nodeUri) }
+        if (isRunningInternal()) {
+            writeActiveSentinel()
+            requestTileRefresh()
+            runCatching { updateNotif(lastNotifText ?: getString(R.string.notif_text_connected)) }
+        }
         val nodes = if (serviceConfig.nodes.isNotEmpty()) {
             serviceConfig.nodes
         } else {
@@ -1149,6 +1295,8 @@ class CoreService : VpnService() {
         }
         log("[core] stop()")
         clearActive(this)
+        clearActiveSentinel()
+        lastNotifText = null
         cancelAllJobs()
         if (NativeLoader.isLoaded()) {
             flushLogsAndStats()
@@ -1177,7 +1325,13 @@ class CoreService : VpnService() {
     fun setNodeInternal(uri: String): Boolean {
         updateConfig { it.copy(uri = uri) }
         return if (isRunningInternal()) {
-            native(false) { MirageNative.setNode(uri) }
+            val ok = native(false) { MirageNative.setNode(uri) }
+            if (ok) {
+                writeActiveSentinel()
+                requestTileRefresh()
+                runCatching { updateNotif(lastNotifText ?: getString(R.string.notif_text_connected)) }
+            }
+            ok
         } else true
     }
 
@@ -1267,19 +1421,95 @@ class CoreService : VpnService() {
         // failAndStop 正是在这种情况下调用本函数的。
         val running = isRunningInternal()
         broadcast { it.onStateChanged(running) }
+        requestTileRefresh()
+    }
+
+    private fun extractStartExtras(intent: Intent): StartExtras = StartExtras(
+        action = intent.action,
+        uri = intent.getStringExtra("uri"),
+        poolSize = if (intent.hasExtra("pool_size")) intent.getIntExtra("pool_size", -1) else null,
+        bypassLan = if (intent.hasExtra("bypass_lan")) intent.getBooleanExtra("bypass_lan", false) else null,
+        ipv6Enabled = if (intent.hasExtra("enable_ipv6")) intent.getBooleanExtra("enable_ipv6", false) else null,
+        mtu = if (intent.hasExtra("mtu")) intent.getIntExtra("mtu", 1500) else null,
+        appFilterJson = intent.getStringExtra("app_filter_json"),
+        directDns = intent.getStringExtra("direct_dns"),
+        remoteDns = intent.getStringExtra("remote_dns"),
+        blockQuic = if (intent.hasExtra("block_quic")) intent.getBooleanExtra("block_quic", true) else null,
+        udpMux = if (intent.hasExtra("udp_mux")) intent.getBooleanExtra("udp_mux", true) else null,
+        autoReconnect = if (intent.hasExtra("auto_reconnect")) intent.getBooleanExtra("auto_reconnect", true) else null,
+        checkIntervalSec = if (intent.hasExtra("check_interval")) intent.getIntExtra("check_interval", 15) else null,
+        failoverMode = intent.getStringExtra("failover_mode"),
+        nodesJson = intent.getStringExtra("nodes_json"),
+        outboundMode = if (intent.hasExtra("outbound_mode")) intent.getIntExtra("outbound_mode", 0) else null,
+        rulesJson = intent.getStringExtra("rules_json"),
+    )
+
+    private fun writeActiveSentinel() {
+        runCatching {
+            val cfg = serviceConfig
+            val nodes = cfg.nodes.ifEmpty { NodeStore.getNodes(this) }
+            val nodeName = resolveActiveNodeName(cfg.uri, nodes)
+            val sentinel = java.io.File(filesDir, SENTINEL_FILE_NAME)
+            val tmp = java.io.File(filesDir, "$SENTINEL_FILE_NAME.tmp")
+            tmp.writeText(nodeName)
+            if (!tmp.renameTo(sentinel)) {
+                sentinel.writeText(nodeName)
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun clearActiveSentinel() {
+        runCatching {
+            java.io.File(filesDir, SENTINEL_FILE_NAME).delete()
+            java.io.File(filesDir, "$SENTINEL_FILE_NAME.tmp").delete()
+        }
+    }
+
+    private fun requestTileRefresh() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching {
+                TileService.requestListeningState(
+                    this,
+                    ComponentName(this, com.mirage.android.service.MirageTileService::class.java)
+                )
+            }
+        }
     }
 
     // ── 前台通知 ─────────────────────────────────────────────────────────
 
-    private fun startForegroundCompat(connected: Boolean = true) {
-        val channel = NotificationChannel("mirage_status", "Mirage VPN 运行状态", NotificationManager.IMPORTANCE_DEFAULT).apply {
-            description = "Mirage VPN 运行状态、流量监控与快捷断开"
+    private fun ensureNotificationChannel(nm: NotificationManager?) {
+        if (nm == null || notifChannelReady) return
+        runCatching { nm.deleteNotificationChannel(LEGACY_NOTIF_CHANNEL_ID) }
+        val channel = NotificationChannel(
+            NOTIF_CHANNEL_ID,
+            getString(R.string.notif_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notif_channel_desc)
             setShowBadge(false)
             setSound(null, null)
             enableVibration(false)
             enableLights(false)
         }
-        getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+        nm.createNotificationChannel(channel)
+        notifChannelReady = true
+    }
+
+    private fun buildConnectedNotifTitle(): String {
+        val cfg = serviceConfig
+        val nodes = cfg.nodes.ifEmpty { NodeStore.getNodes(this) }
+        val nodeName = resolveActiveNodeName(cfg.uri, nodes)
+        if (nodeName.isBlank()) {
+            return getString(R.string.notif_title_connected)
+        }
+        val modeLabel = getString(outboundModeShortRes(cfg.outboundMode))
+        return getString(R.string.notif_title_connected_detail, nodeName, modeLabel)
+    }
+
+    private fun startForegroundCompat(connected: Boolean = true) {
+        ensureNotificationChannel(getSystemService(NotificationManager::class.java))
 
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -1291,16 +1521,19 @@ class CoreService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notif: Notification = NotificationCompat.Builder(this, "mirage_status")
-            .setContentTitle(if (connected) "Mirage 已连接" else "Mirage 正在连接…")
-            .setContentText(if (connected) "流量经 Mirage 隧道转发" else "正在建立隧道")
+        val title = if (connected) buildConnectedNotifTitle() else getString(R.string.notif_title_connecting)
+        val text = if (connected) getString(R.string.notif_text_connected) else getString(R.string.notif_text_connecting)
+
+        val notif: Notification = NotificationCompat.Builder(this, NOTIF_CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(text)
             .setSmallIcon(R.drawable.ic_notification_mirage)
             .setColor(0xFF2481CC.toInt())
             .setContentIntent(pi)
-            .addAction(R.drawable.ic_notification_mirage, "断开连接", stopPi)
+            .addAction(R.drawable.ic_notification_mirage, getString(R.string.notif_action_disconnect), stopPi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
 
@@ -1334,6 +1567,8 @@ class CoreService : VpnService() {
 
     private fun updateNotif(text: String) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
+        ensureNotificationChannel(nm)
+        lastNotifText = text
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val stopIntent = Intent(this, com.mirage.android.receiver.CoreActionReceiver::class.java).setAction(ACTION_STOP)
@@ -1344,16 +1579,16 @@ class CoreService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notif = NotificationCompat.Builder(this, "mirage_status")
-            .setContentTitle("Mirage 已连接")
+        val notif = NotificationCompat.Builder(this, NOTIF_CHANNEL_ID)
+            .setContentTitle(buildConnectedNotifTitle())
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_notification_mirage)
             .setColor(0xFF2481CC.toInt())
             .setContentIntent(pi)
-            .addAction(R.drawable.ic_notification_mirage, "断开连接", stopPi)
+            .addAction(R.drawable.ic_notification_mirage, getString(R.string.notif_action_disconnect), stopPi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
         nm.notify(1, notif)
@@ -1392,6 +1627,9 @@ class CoreService : VpnService() {
 
     override fun onDestroy() {
         clearActive(this)
+        clearActiveSentinel()
+        lastNotifText = null
+        requestTileRefresh()
         log("[core] onDestroy()")
         // 与 stopInternal 同样的锁划分: Stopping 必须在短锁内提交并释放,
         // 否则排队中的 startInternal 永远观测不到它。
@@ -1466,7 +1704,13 @@ class CoreService : VpnService() {
             native(0) { MirageNative.closeAllConnections() }
         override fun setOutboundMode(mode: Int): Boolean {
             updateConfig { it.copy(outboundMode = mode) }
-            return if (isRunningInternal()) native(false) { MirageNative.setOutboundMode(mode) } else true
+            return if (isRunningInternal()) {
+                val ok = native(false) { MirageNative.setOutboundMode(mode) }
+                if (ok) {
+                    runCatching { updateNotif(lastNotifText ?: getString(R.string.notif_text_connected)) }
+                }
+                ok
+            } else true
         }
         override fun getRecentRequestsJson(): String =
             native("[]") { MirageNative.getRecentRequestsJson() }
@@ -1527,6 +1771,9 @@ class CoreService : VpnService() {
         const val ACTION_STOP = "com.mirage.android.STOP"
         const val ACTION_VPN_STOPPED = "com.mirage.android.VPN_STOPPED"
         const val ACTION_VPN_STARTED = "com.mirage.android.VPN_STARTED"
+        const val NOTIF_CHANNEL_ID = "mirage_status_silent"
+        private const val LEGACY_NOTIF_CHANNEL_ID = "mirage_status"
+        const val SENTINEL_FILE_NAME = "mirage_vpn_active"
 
         /**
          * 内核切换/导入/重置请求 ([ANDROID-04])。
@@ -1537,6 +1784,58 @@ class CoreService : VpnService() {
 
         /** startInternal: 停止流程进行中，本次启动请求被拒绝。 */
         const val RC_REJECTED_WHILE_STOPPING = -6
+
+        internal fun outboundModeShortRes(mode: Int): Int = when (mode) {
+            1 -> R.string.mode_short_global
+            2 -> R.string.mode_short_direct
+            else -> R.string.mode_short_rule
+        }
+
+        internal fun resolveActiveNodeName(uri: String, nodes: List<NodeStore.Node>): String {
+            if (uri.isBlank()) return ""
+            val matched = nodes.firstOrNull { it.uri == uri }
+            if (matched != null) {
+                return matched.displayName.trim()
+            }
+            return NodeStore.defaultName(uri).trim()
+        }
+
+        internal fun isSentinelActive(context: Context): Boolean =
+            runCatching { java.io.File(context.filesDir, SENTINEL_FILE_NAME).isFile }.getOrDefault(false)
+
+        internal fun readSentinelNodeName(context: Context): String =
+            runCatching {
+                val f = java.io.File(context.filesDir, SENTINEL_FILE_NAME)
+                if (f.isFile) f.readText().trim() else ""
+            }.getOrDefault("")
+
+        /**
+         * 从持久化 Store 一次性读取完整 [ServiceConfig]，与 [buildStartIntent] 共享单一真源。
+         * 供系统 Always-On VPN 或无 extra 启动时在 `:core` 侧水合全部用户设置。
+         */
+        fun loadPersistedServiceConfig(context: Context): ServiceConfig {
+            val vpnPrefs = context.getSharedPreferences("mirage_vpn_prefs", Context.MODE_PRIVATE)
+            val routingPrefs = context.getSharedPreferences("mirage_routing_prefs", Context.MODE_PRIVATE)
+            val dnsRepo = com.mirage.android.data.repository.DnsRepository.getInstance(context)
+            return ServiceConfig(
+                uri = NodeStore.getSelectedUri(context),
+                poolSize = NodeStore.getPoolSize(context),
+                bypassLan = TunConfigStore.isBypassLanEnabled(context),
+                ipv6Enabled = TunConfigStore.isIpv6Enabled(context),
+                mtu = TunConfigStore.getMtu(context),
+                appFilterConfig = com.mirage.android.core.AppFilterStore.getConfig(context),
+                directDns = dnsRepo.getDirectDns(),
+                remoteDns = dnsRepo.getRemoteDns(),
+                blockQuic = vpnPrefs.getBoolean("block_quic", true),
+                udpMux = vpnPrefs.getBoolean("udp_mux", true),
+                autoReconnect = SettingsStore.isAutoReconnect(context),
+                checkIntervalSec = SettingsStore.getCheckIntervalSec(context),
+                failoverMode = SettingsStore.getFailoverMode(context),
+                nodes = NodeStore.getNodes(context),
+                outboundMode = routingPrefs.getInt("outbound_mode", 0),
+                rulesJson = RuleStore.toJson(context),
+            )
+        }
 
         /** 当前活跃实例 (Rust protect 回调用: VpnService.protect 防隧道环路)。 */
         @Volatile

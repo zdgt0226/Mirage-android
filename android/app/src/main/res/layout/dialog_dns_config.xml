@@ -68,7 +68,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipDirectAli"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/dns_preset_ali"
@@ -76,7 +76,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipDirectTencent"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="DNSPod (119.29.29.29)"
@@ -84,7 +84,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipDirect114"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="114 (114.114.114.114)"
@@ -92,7 +92,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipDirectBaidu"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/dns_preset_baidu"
@@ -100,7 +100,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipDirectCustom"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/custom"
@@ -109,7 +109,7 @@
         </HorizontalScrollView>
 
         <com.google.android.material.textfield.TextInputLayout
-            style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
@@ -156,7 +156,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipRemoteCf"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="Cloudflare (1.1.1.1)"
@@ -164,7 +164,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipRemoteGoogle"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="Google (8.8.8.8)"
@@ -172,7 +172,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipRemoteQuad9"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="Quad9 (9.9.9.9)"
@@ -180,7 +180,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipRemoteOpenDns"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="OpenDNS (208.67.222.222)"
@@ -188,7 +188,7 @@
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipRemoteCustom"
-                    style="@style/Widget.MaterialComponents.Chip.Choice"
+                    style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/custom"
@@ -197,7 +197,7 @@
         </HorizontalScrollView>
 
         <com.google.android.material.textfield.TextInputLayout
-            style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
@@ -228,7 +228,7 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnResetDns"
-                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                style="@style/Widget.Material3.Button.OutlinedButton"
                 android:layout_width="0dp"
                 android:layout_height="46dp"
                 android:layout_marginEnd="6dp"

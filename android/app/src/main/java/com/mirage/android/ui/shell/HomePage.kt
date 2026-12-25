@@ -69,6 +69,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -133,6 +134,8 @@ fun HomePage(
     upstreamHealthy: Boolean,
     nodes: List<Node>,
     selectedNode: Node?,
+    outboundMode: Int,
+    onSelectOutboundMode: (Int) -> Unit,
     onToggle: () -> Unit,
     onSelectNode: (Int) -> Unit,
     trafficViewModel: TrafficViewModel,
@@ -277,6 +280,14 @@ fun HomePage(
                 onSelectNode = { index ->
                     haptics.toggle()
                     onSelectNode(index)
+                },
+            )
+            Spacer(Modifier.height(14.dp))
+            OutboundModeCapsule(
+                outboundMode = outboundMode,
+                onSelectOutboundMode = { mode ->
+                    haptics.toggle()
+                    onSelectOutboundMode(mode)
                 },
             )
         }
@@ -722,6 +733,65 @@ private const val RING_STROKE_DP = 6
 
 /** 扫动弧的弧长（度）。 */
 private const val SWEEP_DEGREES = 100f
+
+/**
+ * 首页三段出站模式切换胶囊（规则 / 全局 / 直连）。
+ *
+ * 与 [NodeDropdown] 共用宽度上下限，360dp 紧凑屏下三段均匀分配不折行。
+ */
+@Composable
+private fun OutboundModeCapsule(
+    outboundMode: Int,
+    onSelectOutboundMode: (Int) -> Unit,
+) {
+    val colors = MaterialTheme.mirage
+    val effectiveMode = if (outboundMode in 0..2) outboundMode else 0
+    val segments = listOf(
+        0 to R.string.mode_short_rule,
+        1 to R.string.mode_short_global,
+        2 to R.string.mode_short_direct,
+    )
+
+    Row(
+        modifier = Modifier
+            .widthIn(min = 216.dp, max = 300.dp)
+            .clip(RoundedCornerShape(50))
+            .background(colors.pillBg)
+            .border(1.dp, colors.pillStroke, RoundedCornerShape(50))
+            .padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        segments.forEach { (mode, labelRes) ->
+            val isSelected = effectiveMode == mode
+            val segShape = RoundedCornerShape(50)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(segShape)
+                    .background(if (isSelected) colors.accentTint else Color.Transparent)
+                    .then(
+                        if (isSelected) {
+                            Modifier.border(1.dp, colors.blue, segShape)
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clickable { onSelectOutboundMode(mode) }
+                    .semantics { this.selected = isSelected }
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stringResource(labelRes),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (isSelected) colors.blue else colors.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
 
 /**
  * 节点下拉。

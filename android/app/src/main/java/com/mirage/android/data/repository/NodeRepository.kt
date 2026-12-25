@@ -98,13 +98,34 @@ class NodeRepository(private val context: Context) {
         }
     }
 
-    private fun saveNodes(list: List<Node>) {
+    private fun serializeNodes(list: List<Node>): String {
         val arr = JSONArray()
         for (n in list) {
             arr.put(JSONObject().put("uri", n.uri).put("name", n.name))
         }
-        val json = arr.toString()
+        return arr.toString()
+    }
+
+    private fun saveNodes(list: List<Node>) {
+        val json = serializeNodes(list)
         prefs.edit().putString(KEY_NODES, json).apply()
+        CoreController.updateNodes(json)
+    }
+
+    /**
+     * 原子重排整个节点列表与选中下标：仅执行一次 SharedPreferences 提交与一次 AIDL
+     * `CoreController.updateNodes` 推送，避免逐项 `updateNode` 循环产生中间重复 URI 与多次写入。
+     */
+    fun reorderNodes(reordered: List<Node>, selectedIndex: Int) {
+        val safeList = reordered.toList()
+        val safeSelected = clampSelectedIndex(selectedIndex, safeList.size)
+        val json = serializeNodes(safeList)
+        _nodes.value = safeList
+        _selectedIndex.value = safeSelected
+        prefs.edit()
+            .putString(KEY_NODES, json)
+            .putInt(KEY_SELECTED, safeSelected)
+            .apply()
         CoreController.updateNodes(json)
     }
 
@@ -391,6 +412,13 @@ class NodeRepository(private val context: Context) {
          */
         fun effectiveMethod(requested: String, coreRunning: Boolean): String =
             if (requested == METHOD_CONNECT && !coreRunning) METHOD_TCP else requested
+
+        internal fun clampSelectedIndex(selectedIndex: Int, size: Int): Int = when {
+            size <= 0 -> -1
+            selectedIndex < 0 -> -1
+            selectedIndex >= size -> size - 1
+            else -> selectedIndex
+        }
 
         @Volatile
         private var instance: NodeRepository? = null

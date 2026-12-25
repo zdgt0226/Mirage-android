@@ -241,6 +241,22 @@ impl GeoSiteMatcher {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSig {
+    path: String,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn file_sig(path: &str) -> Option<FileSig> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileSig {
+        path: path.to_string(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
 #[derive(Default)]
 pub struct GeoStore {
     /// geosite: tag (大写, 如 "CN", "GOOGLE", "CATEGORY-ADS-ALL") -> 哈希索引匹配器
@@ -251,6 +267,8 @@ pub struct GeoStore {
     pub ip_v6: HashMap<String, GeoIpV6Matcher>,
     pub geosite_path: String,
     pub geoip_path: String,
+    geosite_sig: Option<FileSig>,
+    geoip_sig: Option<FileSig>,
 }
 
 impl GeoStore {
@@ -701,43 +719,65 @@ pub fn load_geo_files(geosite_path: &str, geoip_path: &str) -> (usize, usize) {
 /// [CORE-09] 路径为空、文件不存在、读取或解析失败时, **保留 `g` 中已加载的旧数据不被清空**;
 /// 仅当路径非空、读取成功且解析出非空结果时才替换对应的 `g.sites` / `g.ip_v4 + g.ip_v6`。
 pub fn load_geo_files_checked(geosite_path: &str, geoip_path: &str) -> (usize, usize, bool, bool) {
-    // 先在锁外完成文件 I/O 与 protobuf/区间解析, 避免热加载期间长时间阻塞数据面路由读锁。
-    let parsed_sites: Option<HashMap<String, GeoSiteMatcher>> = if !geosite_path.is_empty() {
-        match std::fs::read(geosite_path) {
-            Ok(bytes) => {
-                let site_map = parse_geosite_file(&bytes);
-                if !site_map.is_empty() {
-                    let matchers: HashMap<String, GeoSiteMatcher> = site_map
-                        .into_iter()
-                        .map(|(tag, domains)| (tag, GeoSiteMatcher::new(domains)))
-                        .collect();
-                    info!(
-                        "[GEO] 成功加载 geosite.dat ({} tags, 路径: {})",
-                        matchers.len(),
-                        geosite_path
-                    );
-                    Some(matchers)
-                } else {
-                    warn!(
-                        "[GEO] geosite.dat 解析结果为空, 保留旧数据 (路径: {})",
-                        geosite_path
-                    );
-                    None
-                }
-            }
-            Err(e) => {
-                warn!("[GEO] 读取 geosite.dat 失败 ({}): {}", geosite_path, e);
-                None
-            }
-        }
+    // 若同一文件 (path + len + modified) 已加载且非空, 直接命中跳过重复磁盘读取与 protobuf 重解析,
+    // 消除重连/热启动时数百毫秒至数秒的解析延迟。文件发生 OTA 更新时 mtime/size 变化会触发重载。
+    let req_site_sig = if !geosite_path.is_empty() {
+        file_sig(geosite_path)
     } else {
         None
     };
+    let req_ip_sig = if !geoip_path.is_empty() {
+        file_sig(geoip_path)
+    } else {
+        None
+    };
+    let (site_unchanged, ip_unchanged) = {
+        let g = global_geo().read().unwrap_or_else(|e| e.into_inner());
+        let s_same = req_site_sig.is_some() && g.geosite_sig == req_site_sig && !g.sites.is_empty();
+        let i_same = req_ip_sig.is_some()
+            && g.geoip_sig == req_ip_sig
+            && (!g.ip_v4.is_empty() || !g.ip_v6.is_empty());
+        (s_same, i_same)
+    };
+
+    // 先在锁外完成文件 I/O 与 protobuf/区间解析, 避免热加载期间长时间阻塞数据面路由读锁。
+    let parsed_sites: Option<HashMap<String, GeoSiteMatcher>> =
+        if !geosite_path.is_empty() && !site_unchanged {
+            match std::fs::read(geosite_path) {
+                Ok(bytes) => {
+                    let site_map = parse_geosite_file(&bytes);
+                    if !site_map.is_empty() {
+                        let matchers: HashMap<String, GeoSiteMatcher> = site_map
+                            .into_iter()
+                            .map(|(tag, domains)| (tag, GeoSiteMatcher::new(domains)))
+                            .collect();
+                        info!(
+                            "[GEO] 成功加载 geosite.dat ({} tags, 路径: {})",
+                            matchers.len(),
+                            geosite_path
+                        );
+                        Some(matchers)
+                    } else {
+                        warn!(
+                            "[GEO] geosite.dat 解析结果为空, 保留旧数据 (路径: {})",
+                            geosite_path
+                        );
+                        None
+                    }
+                }
+                Err(e) => {
+                    warn!("[GEO] 读取 geosite.dat 失败 ({}): {}", geosite_path, e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
     let parsed_ips: Option<(
         HashMap<String, GeoIpV4Matcher>,
         HashMap<String, GeoIpV6Matcher>,
-    )> = if !geoip_path.is_empty() {
+    )> = if !geoip_path.is_empty() && !ip_unchanged {
         match std::fs::read(geoip_path) {
             Ok(bytes) => {
                 let (v4_raw, v6_raw) = parse_geoip_file(&bytes);
@@ -775,17 +815,19 @@ pub fn load_geo_files_checked(geosite_path: &str, geoip_path: &str) -> (usize, u
     };
 
     let mut g = global_geo().write().unwrap_or_else(|e| e.into_inner());
-    let mut site_applied = false;
-    let mut ip_applied = false;
+    let mut site_applied = site_unchanged;
+    let mut ip_applied = ip_unchanged;
     if let Some(sites) = parsed_sites {
         g.sites = sites;
         g.geosite_path = geosite_path.to_string();
+        g.geosite_sig = req_site_sig;
         site_applied = true;
     }
     if let Some((ip_v4, ip_v6)) = parsed_ips {
         g.ip_v4 = ip_v4;
         g.ip_v6 = ip_v6;
         g.geoip_path = geoip_path.to_string();
+        g.geoip_sig = req_ip_sig;
         ip_applied = true;
     }
 
@@ -1106,7 +1148,30 @@ mod tests {
         assert!(!site_applied && !ip_applied);
         assert!(match_geosite_tag("P1ATEST", "x.p1atest.example"));
 
-        // 4. load_geo_files 旧签名行为一致
+        // 4. 同文件指纹未变: 跳过重复解析并保持 applied=true
+        let (sites_cached, _, site_applied_cached, ip_applied_cached) =
+            load_geo_files_checked(geosite_path.to_str().unwrap(), "");
+        assert_eq!(sites_cached, 1);
+        assert!(site_applied_cached && !ip_applied_cached);
+
+        // 5. 文件内容/长度变化: 指纹失效并重新加载新 tag
+        let mut domain_msg2 = vec![0x08u8, 0x02, 0x12, 0x11]; // type=2 (SUFFIX), len 17
+        domain_msg2.extend_from_slice(b"reloaded2.example");
+        let mut entry2 = vec![0x0Au8, 0x08]; // field 1 (LEN), len 8
+        entry2.extend_from_slice(b"P1ATEST2");
+        entry2.push(0x12);
+        entry2.push(domain_msg2.len() as u8);
+        entry2.extend_from_slice(&domain_msg2);
+        let mut file2 = vec![0x0Au8, entry2.len() as u8];
+        file2.extend_from_slice(&entry2);
+        std::fs::write(&geosite_path, &file2).unwrap();
+        let (sites_reloaded, _, site_applied_reloaded, _) =
+            load_geo_files_checked(geosite_path.to_str().unwrap(), "");
+        assert_eq!(sites_reloaded, 1);
+        assert!(site_applied_reloaded);
+        assert!(match_geosite_tag("P1ATEST2", "a.reloaded2.example"));
+
+        // 6. load_geo_files 旧签名行为一致
         let (sites_after3, _) = load_geo_files("", "");
         assert_eq!(sites_after3, 1);
 

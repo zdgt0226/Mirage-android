@@ -5,6 +5,7 @@ import android.content.Context
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,11 +29,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog as ComposeAlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +46,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -56,6 +61,7 @@ import com.mirage.android.data.model.Node
 import com.mirage.android.ui.NodeEditDialog
 import com.mirage.android.ui.theme.mirage
 import com.mirage.android.data.repository.NodeRepository
+import com.mirage.android.ui.util.QrCodeGenerator
 import com.mirage.android.ui.viewmodel.NodesViewModel
 
 /** 节点行 RTT 着色的分档阈值（毫秒）。沿用 `NodeAdapter` 的 100 / 250 两档。 */
@@ -84,13 +90,32 @@ fun NodesPage(
     val autoSelect by viewModel.isAutoSelect.collectAsStateWithLifecycle()
     val testMethod by viewModel.testMethod.collectAsStateWithLifecycle()
     val poolSize by viewModel.poolSize.collectAsStateWithLifecycle()
+    var qrShareNode by remember { mutableStateOf<Node?>(null) }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .statusBarsPadding(),
     ) {
-        PageHeader(title = stringResource(R.string.nav_nodes_title))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.weight(1f)) {
+                PageHeader(title = stringResource(R.string.nav_nodes_title))
+            }
+            if (nodes.isNotEmpty()) {
+                ActionChip(
+                    label = stringResource(R.string.nodes_sort_latency),
+                ) {
+                    if (viewModel.sortByLatency()) {
+                        Toast.makeText(context, R.string.nodes_sorted_by_latency, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
 
         // 操作条。横向可滚是刻意的: 六个动作在 360dp 宽下放不下,
         // 换成折叠菜单会把高频的「测速」藏进二级。
@@ -190,12 +215,99 @@ fun NodesPage(
                             }
                         },
                         onCopy = { copyUri(context, node) },
+                        onShareQr = { qrShareNode = node },
                         onDelete = { confirmDelete(context, viewModel, index, node) },
                     )
                 }
             }
         }
     }
+
+    qrShareNode?.let { node ->
+        NodeQrShareDialog(
+            node = node,
+            onCopy = { copyUri(context, node) },
+            onDismiss = { qrShareNode = null },
+        )
+    }
+}
+
+@Composable
+private fun NodeQrShareDialog(
+    node: Node,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = MaterialTheme.mirage
+    val qrBitmap = remember(node.uri) {
+        QrCodeGenerator.generateBitmap(node.uri, sizePx = 560)
+    }
+
+    ComposeAlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text(
+                    text = stringResource(R.string.node_qr_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.ink,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = node.displayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (qrBitmap != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.White)
+                            .padding(12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            bitmap = qrBitmap.asImageBitmap(),
+                            contentDescription = stringResource(R.string.node_qr_title),
+                            modifier = Modifier.size(220.dp),
+                            filterQuality = FilterQuality.None,
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = stringResource(R.string.node_qr_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkSecondary,
+                    )
+                } else {
+                    Text(
+                        text = stringResource(R.string.node_qr_too_long),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onCopy) {
+                Text(stringResource(R.string.node_menu_copy))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.close))
+            }
+        },
+    )
 }
 
 @Composable
@@ -207,6 +319,7 @@ private fun NodeRow(
     onEdit: () -> Unit,
     onTogglePfs: () -> Unit,
     onCopy: () -> Unit,
+    onShareQr: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = MaterialTheme.mirage
@@ -268,6 +381,7 @@ private fun NodeRow(
             pfsEnabled = node.pfs,
             onTest = onTest,
             onCopy = onCopy,
+            onShareQr = onShareQr,
             onEdit = onEdit,
             onTogglePfs = onTogglePfs,
             onDelete = onDelete,
@@ -305,6 +419,7 @@ private fun NodeOverflow(
     pfsEnabled: Boolean,
     onTest: () -> Unit,
     onCopy: () -> Unit,
+    onShareQr: () -> Unit,
     onEdit: () -> Unit,
     onTogglePfs: () -> Unit,
     onDelete: () -> Unit,
@@ -333,6 +448,7 @@ private fun NodeOverflow(
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             MenuAction(R.string.node_menu_test) { open = false; onTest() }
             MenuAction(R.string.node_menu_copy) { open = false; onCopy() }
+            MenuAction(R.string.node_menu_qr) { open = false; onShareQr() }
             MenuAction(R.string.node_edit_title) { open = false; onEdit() }
             MenuAction(
                 if (pfsEnabled) R.string.node_menu_pfs_disable else R.string.node_menu_pfs_enable

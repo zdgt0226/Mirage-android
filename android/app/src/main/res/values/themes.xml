@@ -1,22 +1,48 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Telegram 现代化清爽扁平风格主题: 沉浸式透明状态栏 + 经典蓝 + 圆角卡片。
-         公共项抽到 Base.Theme.Mirage, 明暗两侧只覆盖系统栏前景色
-         (values-night/themes.xml 同名 Theme.Mirage 覆盖为 false)。 -->
+         公共项抽到 Base.Theme.Mirage, 明暗两侧通过 colors.xml / values-night/themes.xml 协同切换。 -->
     <style name="Base.Theme.Mirage" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- Material3 核心语义与表面层级角色 (对齐 MirageTheme.kt, 避免 M3 基线紫泄露) -->
         <item name="colorPrimary">@color/meow_blue</item>
         <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">@color/meow_accent_tint</item>
+        <item name="colorOnPrimaryContainer">@color/meow_ink</item>
         <item name="colorSecondary">@color/meow_download</item>
+        <item name="colorOnSecondary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">@color/meow_accent_tint</item>
+        <item name="colorOnSecondaryContainer">@color/meow_ink</item>
         <item name="android:colorBackground">@color/meow_canvas</item>
+        <item name="colorOnBackground">@color/meow_ink</item>
         <item name="colorSurface">@color/meow_card</item>
+        <item name="colorOnSurface">@color/meow_ink</item>
+        <item name="colorSurfaceVariant">@color/pill_bg</item>
+        <item name="colorOnSurfaceVariant">@color/meow_ink_secondary</item>
+        <item name="colorSurfaceContainerLowest">@color/meow_canvas</item>
+        <item name="colorSurfaceContainerLow">@color/meow_card</item>
+        <item name="colorSurfaceContainer">@color/meow_card</item>
+        <item name="colorSurfaceContainerHigh">@color/pill_bg</item>
+        <item name="colorSurfaceContainerHighest">@color/node_row_selected</item>
+        <item name="colorOutline">@color/meow_outline</item>
+        <item name="colorOutlineVariant">@color/meow_outline</item>
+        <item name="colorError">@color/meow_error</item>
+        <item name="colorOnError">#FFFFFF</item>
+        <item name="elevationOverlayEnabled">false</item>
+
         <item name="android:windowBackground">@color/meow_canvas</item>
         <item name="android:textColor">@color/meow_ink</item>
-        
+        <item name="android:textColorPrimary">@color/meow_ink</item>
+        <item name="android:textColorSecondary">@color/meow_ink_secondary</item>
+
         <!-- 任务栏/状态栏透明 (结合 WindowInsets 沉浸式渲染) -->
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
 
-        <!-- 卡片: Telegram 扁平圆角 (14dp) + 0.8dp 极细边框 -->
+        <!-- 对话框明暗一致覆层 (AppCompat AlertDialog 与 MaterialAlertDialog 统一表面与按钮对比度) -->
+        <item name="alertDialogTheme">@style/ThemeOverlay.Mirage.AlertDialog</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.Mirage.MaterialAlertDialog</item>
+
+        <!-- 卡片: Telegram 扁平圆角 (14dp) + 1dp 极细边框 -->
         <item name="materialCardViewStyle">@style/MirageCard</item>
 
         <!-- 按钮: 胶囊圆角 (24dp) 填充 -->
@@ -32,20 +58,50 @@
         <item name="android:windowLightNavigationBar">true</item>
     </style>
 
-    <!--
-        关掉 Material3 的 elevation overlay。
-        该 overlay 只在填充色**恰好等于 colorSurface** 时生效, 而 colorSurface 就是
-        meow_card (#FFFFFF) —— 节点卡片未选中态正好是这个值。卡片自己 cardElevation=0,
-        但 overlay 算的是父级绝对 elevation: 在「节点」Tab 里是 0 所以看不出来, 放进
-        BottomSheet 后父级抬得很高, 白卡片被叠成 #DEECF7 (colorPrimary 约 15%),
-        看上去像是未选中的那一行被高亮了。选中色 #E8F1FC 不等于 colorSurface, 反而
-        不受影响, 于是两行的视觉恰好反过来。真机取像素值定位。
-    -->
-    <style name="MirageNoElevationOverlay">
-        <item name="elevationOverlayEnabled">false</item>
+    <style name="ThemeOverlay.Mirage.AlertDialog" parent="ThemeOverlay.AppCompat.Dialog.Alert">
+        <item name="colorBackgroundFloating">@color/meow_card</item>
+        <item name="android:colorBackground">@color/meow_card</item>
+        <item name="colorSurface">@color/meow_card</item>
+        <item name="colorSurfaceContainerHigh">@color/meow_card</item>
+        <item name="colorOnSurface">@color/meow_ink</item>
+        <item name="colorOnSurfaceVariant">@color/meow_ink_secondary</item>
+        <item name="colorPrimary">@color/meow_blue</item>
+        <item name="colorAccent">@color/meow_blue</item>
+        <item name="colorControlActivated">@color/meow_blue</item>
+        <item name="colorControlNormal">@color/meow_ink_secondary</item>
+        <item name="android:textColorPrimary">@color/meow_ink</item>
+        <item name="android:textColorSecondary">@color/meow_ink_secondary</item>
+        <item name="buttonBarPositiveButtonStyle">@style/Widget.Mirage.Dialog.Button</item>
+        <item name="buttonBarNegativeButtonStyle">@style/Widget.Mirage.Dialog.Button.Muted</item>
+        <item name="buttonBarNeutralButtonStyle">@style/Widget.Mirage.Dialog.Button</item>
     </style>
 
-    <style name="MirageCard" parent="Widget.MaterialComponents.CardView">
+    <style name="ThemeOverlay.Mirage.MaterialAlertDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="colorSurface">@color/meow_card</item>
+        <item name="colorSurfaceContainerHigh">@color/meow_card</item>
+        <item name="colorOnSurface">@color/meow_ink</item>
+        <item name="colorOnSurfaceVariant">@color/meow_ink_secondary</item>
+        <item name="colorPrimary">@color/meow_blue</item>
+        <item name="colorControlActivated">@color/meow_blue</item>
+        <item name="colorControlNormal">@color/meow_ink_secondary</item>
+        <item name="android:textColorPrimary">@color/meow_ink</item>
+        <item name="android:textColorSecondary">@color/meow_ink_secondary</item>
+        <item name="buttonBarPositiveButtonStyle">@style/Widget.Mirage.Dialog.Button</item>
+        <item name="buttonBarNegativeButtonStyle">@style/Widget.Mirage.Dialog.Button.Muted</item>
+        <item name="buttonBarNeutralButtonStyle">@style/Widget.Mirage.Dialog.Button</item>
+    </style>
+
+    <style name="Widget.Mirage.Dialog.Button" parent="Widget.Material3.Button.TextButton.Dialog">
+        <item name="android:textColor">@color/meow_blue</item>
+        <item name="backgroundTint">@android:color/transparent</item>
+    </style>
+
+    <style name="Widget.Mirage.Dialog.Button.Muted" parent="Widget.Material3.Button.TextButton.Dialog">
+        <item name="android:textColor">@color/meow_ink_secondary</item>
+        <item name="backgroundTint">@android:color/transparent</item>
+    </style>
+
+    <style name="MirageCard" parent="Widget.Material3.CardView.Outlined">
         <item name="cardCornerRadius">14dp</item>
         <item name="cardElevation">0dp</item>
         <item name="strokeColor">@color/meow_outline</item>
@@ -53,20 +109,9 @@
         <item name="cardBackgroundColor">@color/meow_card</item>
     </style>
 
-    <style name="MirageSettingsSection">
-        <item name="android:layout_width">wrap_content</item>
-        <item name="android:layout_height">wrap_content</item>
-        <item name="android:layout_marginTop">18dp</item>
-        <item name="android:layout_marginStart">4dp</item>
-        <item name="android:textColor">@color/meow_ink_secondary</item>
-        <item name="android:textSize">11.5sp</item>
-        <item name="android:textStyle">bold</item>
-        <item name="android:letterSpacing">0.08</item>
-    </style>
-
     <style name="MirageButton" parent="Widget.Material3.Button">
         <item name="cornerRadius">24dp</item>
-        <item name="android:textColor">#FFFFFF</item>
+        <item name="android:textColor">?attr/colorOnPrimary</item>
         <item name="backgroundTint">@color/meow_blue</item>
         <item name="elevation">0dp</item>
         <item name="android:fontFamily">sans-serif-medium</item>
@@ -79,73 +124,5 @@
         <item name="android:textColor">@color/meow_ink</item>
         <item name="android:textColorHint">@color/meow_ink_secondary</item>
         <item name="android:textSize">14sp</item>
-    </style>
-
-    <style name="MirageNavTextAppearance" parent="TextAppearance.Material3.LabelSmall">
-        <item name="android:textSize">11sp</item>
-        <item name="android:fontFamily">sans-serif-medium</item>
-        <item name="android:includeFontPadding">false</item>
-    </style>
-
-    <!-- 底部导航指示胶囊 (Telegram 风格浅蓝胶囊) -->
-    <style name="MirageNavIndicator" parent="Widget.Material3.BottomNavigationView.ActiveIndicator">
-        <item name="android:color">@color/meow_accent_tint</item>
-        <item name="android:width">48dp</item>
-        <item name="android:height">28dp</item>
-        <item name="shapeAppearance">@style/ShapeAppearance.Material3.Corner.Full</item>
-    </style>
-
-    <!--
-        流体排版系统 (遵循 WWDC The Details of UI Typography 规范):
-        - 字距随字号反向: 大字号收紧 (负字距), 正文归零, 小字号略微放开
-        - 行高随字号反向: 大字号紧凑 (1.1x), 正文宽松舒适 (1.25x)
-        - 中文排版克制: 汉字为定宽方块字, 负字距过大会粘连, 因此 Display 取 -0.015, Title 取 -0.01
-        - 多维层次: 字号 + 字重 + 行高 + 字距 组合
-    -->
-
-    <!-- 1. Display: 核心大数值显示、主页面大标题 (20sp - 22sp) -->
-    <style name="TextAppearance.Mirage.Display" parent="TextAppearance.Material3.HeadlineMedium">
-        <item name="android:textSize">20sp</item>
-        <item name="android:fontFamily">sans-serif-medium</item>
-        <item name="android:textStyle">bold</item>
-        <item name="android:letterSpacing">-0.015</item>
-        <item name="android:lineSpacingMultiplier">1.1</item>
-        <item name="android:textColor">@color/meow_ink</item>
-    </style>
-
-    <!-- 2. Title: 模块主标题、Hero 连接按钮主字 (16sp - 18sp) -->
-    <style name="TextAppearance.Mirage.Title" parent="TextAppearance.Material3.TitleMedium">
-        <item name="android:textSize">16sp</item>
-        <item name="android:fontFamily">sans-serif-medium</item>
-        <item name="android:letterSpacing">-0.01</item>
-        <item name="android:lineSpacingMultiplier">1.15</item>
-        <item name="android:textColor">@color/meow_ink</item>
-    </style>
-
-    <!-- 3. Body: 列表卡片主要内容、正文描述 (13.5sp - 14sp) -->
-    <style name="TextAppearance.Mirage.Body" parent="TextAppearance.Material3.BodyMedium">
-        <item name="android:textSize">14sp</item>
-        <item name="android:fontFamily">sans-serif</item>
-        <item name="android:letterSpacing">0.0</item>
-        <item name="android:lineSpacingMultiplier">1.25</item>
-        <item name="android:textColor">@color/meow_ink</item>
-    </style>
-
-    <!-- 4. Label: 按钮标签、操作药丸、分段选择、次要字段名 (12sp - 12.5sp) -->
-    <style name="TextAppearance.Mirage.Label" parent="TextAppearance.Material3.LabelLarge">
-        <item name="android:textSize">12sp</item>
-        <item name="android:fontFamily">sans-serif-medium</item>
-        <item name="android:letterSpacing">0.02</item>
-        <item name="android:lineSpacingMultiplier">1.15</item>
-        <item name="android:textColor">@color/meow_ink</item>
-    </style>
-
-    <!-- 5. Caption: 统计小字段、微时间戳、辅助说明、状态标签 (10.5sp - 11.5sp) -->
-    <style name="TextAppearance.Mirage.Caption" parent="TextAppearance.Material3.BodySmall">
-        <item name="android:textSize">11sp</item>
-        <item name="android:fontFamily">sans-serif</item>
-        <item name="android:letterSpacing">0.03</item>
-        <item name="android:lineSpacingMultiplier">1.2</item>
-        <item name="android:textColor">@color/meow_ink_secondary</item>
     </style>
 </resources>
