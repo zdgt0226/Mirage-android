@@ -23,11 +23,11 @@ val MirageShapes = Shapes(
 
 private fun lightScheme(c: MirageColors): ColorScheme = lightColorScheme(
     primary = c.blue,
-    onPrimary = Color.White,
+    onPrimary = c.onBlue,
     primaryContainer = c.accentTint,
     onPrimaryContainer = c.ink,
     secondary = c.download,
-    onSecondary = Color.White,
+    onSecondary = c.onBlue,
     secondaryContainer = Color(0xFFE8F8FF),
     onSecondaryContainer = c.ink,
     tertiary = c.navy,
@@ -66,11 +66,11 @@ private fun lightScheme(c: MirageColors): ColorScheme = lightColorScheme(
 
 private fun darkScheme(c: MirageColors): ColorScheme = darkColorScheme(
     primary = c.blue,
-    onPrimary = Color.White,
+    onPrimary = c.onBlue,
     primaryContainer = c.nodeRowSelected,
     onPrimaryContainer = c.ink,
     secondary = c.download,
-    onSecondary = Color.White,
+    onSecondary = c.onBlue,
     secondaryContainer = c.avatarBg,
     onSecondaryContainer = c.ink,
     tertiary = c.navy,

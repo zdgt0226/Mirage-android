@@ -11,7 +11,10 @@
     <color name="meow_upload">#FFB84D</color>
     <color name="meow_download">#2CB5FF</color>
     <color name="meow_outline">#2C4A60</color>
+    <color name="meow_ink_secondary">#94A8B8</color> <!-- 次要辅助字: 暗卡片上对比度 > 6:1 (WCAG AA) -->
     <color name="meow_disconnected">#5A7484</color>
+    <color name="meow_accent_tint">#1B3348</color>   <!-- 选中胶囊底色: 修复暗色下近白 #E8F2FA 胶囊 -->
+    <color name="meow_error">#FF6961</color>         <!-- 错误红: 暗色下比 #FF3B30 更清晰 -->
     <color name="node_row_selected">#1B3348</color>
     <color name="node_row_default">#152430</color>
     <color name="avatar_bg">#1E3346</color>

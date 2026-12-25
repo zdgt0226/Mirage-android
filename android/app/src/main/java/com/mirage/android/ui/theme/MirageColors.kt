@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.Color
 @Immutable
 data class MirageColors(
     val blue: Color,
+    val onBlue: Color,
     val ginger: Color,
     val navy: Color,
     val ink: Color,
@@ -32,6 +33,7 @@ data class MirageColors(
 
 val MirageLightColors = MirageColors(
     blue = Color(0xFF2481CC),
+    onBlue = Color(0xFFFFFFFF),
     ginger = Color(0xFFFF9500),
     navy = Color(0xFF1C6CA8),
     ink = Color(0xFF17212B),
@@ -39,8 +41,8 @@ val MirageLightColors = MirageColors(
     canvas = Color(0xFFF0F2F5),
     card = Color(0xFFFFFFFF),
     connected = Color(0xFF34C759),
-    upload = Color(0xFF2481CC),
-    download = Color(0xFF2AA3EF),
+    upload = Color(0xFFD97706),
+    download = Color(0xFF2481CC),
     outline = Color(0xFFE3E7EB),
     disconnected = Color(0xFF8E959E),
     error = Color(0xFFFF3B30),
@@ -54,10 +56,11 @@ val MirageLightColors = MirageColors(
 
 val MirageDarkColors = MirageColors(
     blue = Color(0xFF2CB5FF),
+    onBlue = Color(0xFF0B1720),
     ginger = Color(0xFFFFB340),
     navy = Color(0xFF9CC5FF),
     ink = Color(0xFFE8F2FA),
-    inkSecondary = Color(0xFF707579), // Not covered in values-night, fallback to values/colors.xml
+    inkSecondary = Color(0xFF94A8B8),
     canvas = Color(0xFF0B1720),
     card = Color(0xFF152430),
     connected = Color(0xFF33C377),
@@ -65,8 +68,8 @@ val MirageDarkColors = MirageColors(
     download = Color(0xFF2CB5FF),
     outline = Color(0xFF2C4A60),
     disconnected = Color(0xFF5A7484),
-    error = Color(0xFFFF3B30),        // Not covered in values-night, fallback to values/colors.xml
-    accentTint = Color(0xFFE8F2FA),   // Not covered in values-night, fallback to values/colors.xml
+    error = Color(0xFFFF6961),
+    accentTint = Color(0xFF1B3348),
     nodeRowSelected = Color(0xFF1B3348),
     nodeRowDefault = Color(0xFF152430),
     avatarBg = Color(0xFF1E3346),

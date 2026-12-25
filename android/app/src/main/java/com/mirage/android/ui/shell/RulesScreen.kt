@@ -757,7 +757,9 @@ private fun RuleOverflowMenu(
                     haptics.tap()
                     open = true
                 }
-                .padding(horizontal = 8.dp, vertical = 4.dp)
+                // 48dp 方形热区, 与 NodesPage 的 NodeOverflow 对齐。
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .padding(horizontal = 18.dp, vertical = 10.dp)
                 .semantics { contentDescription = moreDesc },
         )
         DropdownMenu(

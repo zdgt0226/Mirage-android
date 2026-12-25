@@ -1,6 +1,5 @@
 package com.mirage.android.ui.adapter
 
-import android.graphics.Color
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -52,10 +51,10 @@ class CoreAdapter(
 
             if (isSelected) {
                 binding.cardCore.strokeColor = ContextCompat.getColor(ctx, R.color.meow_blue)
-                binding.cardCore.setCardBackgroundColor(Color.parseColor("#0A0077CC"))
+                binding.cardCore.setCardBackgroundColor(ContextCompat.getColor(ctx, R.color.node_row_selected))
             } else {
                 binding.cardCore.strokeColor = ContextCompat.getColor(ctx, R.color.meow_outline)
-                binding.cardCore.setCardBackgroundColor(Color.WHITE)
+                binding.cardCore.setCardBackgroundColor(ContextCompat.getColor(ctx, R.color.meow_card))
             }
 
             if (item.isBuiltin) {

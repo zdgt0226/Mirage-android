@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -45,6 +46,8 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
@@ -367,13 +370,14 @@ private fun PanelChip(
                 haptics.segmentTick()
                 onClick()
             }
-            .padding(horizontal = 14.dp, vertical = 6.dp),
+            .semantics { this.selected = selected }
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
-            color = if (selected) Color.White else colors.inkSecondary,
+            color = if (selected) colors.onBlue else colors.inkSecondary,
         )
     }
 }
@@ -431,7 +435,8 @@ private fun ConnectionItem(
                 Spacer(Modifier.width(6.dp))
                 Text(
                     text = "↑${item.upFormatted} ↓${item.downFormatted}",
-                    style = MaterialTheme.typography.labelSmall,
+                    // tnum 等宽数字: 流量实时刷新时不左右抖。
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                     color = colors.inkSecondary,
                     maxLines = 1,
                 )
@@ -444,7 +449,7 @@ private fun ConnectionItem(
                 Spacer(Modifier.width(6.dp))
                 Text(
                     text = DateUtils.formatElapsedTime(item.durationSecs),
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                     color = colors.inkSecondary,
                     maxLines = 1,
                 )
@@ -461,7 +466,10 @@ private fun ConnectionItem(
                     haptics.tap()
                     onClose()
                 }
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                // 36dp 触控下限 + 8dp 垂直内边距: 「断开」是行内最小可点元素,
+                // 给足热区, 免得在密集的连接列表里误触邻居。
+                .defaultMinSize(minHeight = 36.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(

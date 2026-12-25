@@ -9,8 +9,8 @@
     <color name="meow_canvas">#F0F2F5</color>        <!-- 背景: 极简纯净浅灰底色 -->
     <color name="meow_card">#FFFFFF</color>          <!-- 卡片表面色: 纯白 -->
     <color name="meow_connected">#34C759</color>     <!-- 激活连接绿 (Telegram 绿) -->
-    <color name="meow_upload">#2481CC</color>        <!-- 上传流量: 经典蓝 -->
-    <color name="meow_download">#2AA3EF</color>      <!-- 下载流量: 天空蓝 -->
+    <color name="meow_upload">#D97706</color>       <!-- 上传流量: 琥珀橙 (与暗色 #FFB84D 同色相, 和高亮蓝区分) -->
+    <color name="meow_download">#2481CC</color>     <!-- 下载流量: 天蓝 (与暗色 #2CB5FF 同色相) -->
     <color name="meow_outline">#E3E7EB</color>       <!-- 卡片精细边框 -->
     <color name="meow_disconnected">#8E959E</color>  <!-- 未连接/待机灰 -->
     <color name="meow_accent_tint">#E8F2FA</color>   <!-- 浅蓝淡色胶囊底色 -->

@@ -20,9 +20,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -143,6 +146,14 @@ fun SettingsPage(
                     titleRes = blockTitleRes(block),
                     entries = entries,
                     expanded = expanded == block.ordinal,
+                    // 收起态只给「当前值」要紧的三块留一行摘要:
+                    // 路由 (出站模式)、DNS、连接 (池大小)。
+                    collapsedSummary = when (block) {
+                        SettingsBlock.Routing -> stringResource(outboundModeTitleRes(outboundMode))
+                        SettingsBlock.Dns -> dnsSummary
+                        SettingsBlock.Connection -> stringResource(R.string.nodes_pool_fmt, poolSize)
+                        SettingsBlock.Core, SettingsBlock.Config -> null
+                    },
                     // 手风琴: 同时只开一块。全开会让这一页退化成一条长列表,
                     // 而「分块」的意义正是一次只看一组。
                     onToggle = {
@@ -169,6 +180,8 @@ private fun SettingsBlockCard(
     titleRes: Int,
     entries: List<SettingsEntry>,
     expanded: Boolean,
+    /** 收起态标题旁展示的一行压缩摘要 (如当前出站模式 / DNS 配置)。 */
+    collapsedSummary: String? = null,
     onToggle: () -> Unit,
 ) {
     val colors = MaterialTheme.mirage
@@ -195,8 +208,24 @@ private fun SettingsBlockCard(
                 text = stringResource(titleRes),
                 style = MaterialTheme.typography.headlineSmall,
                 color = colors.ink,
-                modifier = Modifier.weight(1f),
+                maxLines = 1,
             )
+            if (!expanded && !collapsedSummary.isNullOrBlank()) {
+                // 收起态也留一行当前配置, 右对齐并在窄屏自动截断, 绝不挤压左侧标题换行。
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = collapsedSummary,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
             Text(
                 text = "›",
                 style = MaterialTheme.typography.headlineSmall,
@@ -220,6 +249,12 @@ private fun SettingsBlockCard(
         ) {
             Column {
                 entries.forEach { entry ->
+                    // 细分隔线: 多行展开时不致糊成一整块。
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = colors.outline.copy(alpha = 0.6f),
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
                     SettingsRow(entry)
                 }
                 Spacer(Modifier.height(6.dp))

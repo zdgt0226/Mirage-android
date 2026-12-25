@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Telegram 现代化清爽扁平风格主题: 沉浸式透明状态栏 + 经典蓝 + 圆角卡片 -->
-    <style name="Theme.Mirage" parent="Theme.Material3.DayNight.NoActionBar">
+    <!-- Telegram 现代化清爽扁平风格主题: 沉浸式透明状态栏 + 经典蓝 + 圆角卡片。
+         公共项抽到 Base.Theme.Mirage, 明暗两侧只覆盖系统栏前景色
+         (values-night/themes.xml 同名 Theme.Mirage 覆盖为 false)。 -->
+    <style name="Base.Theme.Mirage" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">@color/meow_blue</item>
         <item name="colorOnPrimary">#FFFFFF</item>
         <item name="colorSecondary">@color/meow_download</item>
@@ -13,8 +15,6 @@
         <!-- 任务栏/状态栏透明 (结合 WindowInsets 沉浸式渲染) -->
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
 
         <!-- 卡片: Telegram 扁平圆角 (14dp) + 0.8dp 极细边框 -->
         <item name="materialCardViewStyle">@style/MirageCard</item>
@@ -25,6 +25,11 @@
 
         <!-- 输入框: 填充背景 + 圆角 10dp -->
         <item name="android:editTextStyle">@style/MirageEditText</item>
+    </style>
+
+    <style name="Theme.Mirage" parent="Base.Theme.Mirage">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
     </style>
 
     <!--

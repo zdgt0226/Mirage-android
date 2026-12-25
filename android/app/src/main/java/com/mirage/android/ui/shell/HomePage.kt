@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
@@ -141,6 +142,7 @@ fun HomePage(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val haptics = rememberShellHaptics()
+    val colors = MaterialTheme.mirage
     val usage by trafficViewModel.usage.collectAsStateWithLifecycle()
     // 导航栏 inset: 面板收起位与静息层的底部留白都要把它算进去 (见 DOTS_RESERVE)。
     val navBottomPx = WindowInsets.navigationBars.getBottom(density)
@@ -258,7 +260,14 @@ fun HomePage(
             Text(
                 text = statusLabel(state, upstreamHealthy),
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.mirage.inkSecondary,
+                // 状态副标题按语义着色: 错误红、连上但上游不可用警示橙、
+                // 健康连接绿, 其余中性。颜色本身就是状态的一部分。
+                color = when {
+                    state is VpnState.Error -> colors.error
+                    state is VpnState.Connected && !upstreamHealthy -> colors.ginger
+                    state is VpnState.Connected -> colors.connected
+                    else -> colors.inkSecondary
+                },
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(28.dp))
@@ -456,7 +465,10 @@ private fun PanelSummary(
             )
             Spacer(Modifier.height(12.dp))
         }
-        Row(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             RateCell(
                 label = stringResource(R.string.rate_up_label),
                 value = stats.upRateFormatted,
@@ -480,13 +492,13 @@ private fun PanelSummary(
                 } else {
                     stringResource(R.string.home_latency_none)
                 },
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
                 color = colors.inkSecondary,
                 modifier = Modifier.weight(1f),
             )
             Text(
                 text = stringResource(R.string.home_conns_fmt, stats.tcpConns + stats.udpFlows),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
                 color = colors.inkSecondary,
                 modifier = Modifier.weight(1f),
             )
@@ -498,7 +510,7 @@ private fun PanelSummary(
                 stats.upTotalFormatted,
                 stats.downTotalFormatted,
             ),
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
             color = colors.inkSecondary,
         )
         Spacer(Modifier.height(4.dp))
@@ -508,7 +520,7 @@ private fun PanelSummary(
                 usage.fmt { it.todayUp },
                 usage.fmt { it.todayDown },
             ),
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
             color = colors.inkSecondary,
         )
         Spacer(Modifier.height(4.dp))
@@ -518,7 +530,7 @@ private fun PanelSummary(
                 usage.fmt { it.monthUp },
                 usage.fmt { it.monthDown },
             ),
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
             color = colors.inkSecondary,
         )
     }
@@ -535,16 +547,25 @@ private fun RateCell(
     tint: Color,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier = modifier) {
+    val colors = MaterialTheme.mirage
+    Column(
+        modifier = modifier
+            // 柔和卡片容器: 两个速率各占一张小卡, 不再像两个裸数字悬在面板里。
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.pillBg)
+            .border(1.dp, colors.pillStroke, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+    ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.mirage.inkSecondary,
+            color = colors.inkSecondary,
         )
         Spacer(Modifier.height(2.dp))
         Text(
             text = value,
-            style = MaterialTheme.typography.headlineMedium,
+            // tnum 等宽数字: 速率实时刷新时数字宽度不再左右抖动。
+            style = MaterialTheme.typography.headlineMedium.copy(fontFeatureSettings = "tnum"),
             color = tint,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -603,6 +624,15 @@ private fun HeroToggle(state: VpnState, upstreamHealthy: Boolean, onToggle: () -
             }
             .clip(CircleShape)
             .background(colors.card)
+            // 已连接的健康态叠一层极淡绿氛围底: 让连上的圆比没连时更有生命感。
+            // 0.08 只够看出色调, 不影响环与文字; 减弱动效不受影响。
+            .background(
+                if (state is VpnState.Connected && upstreamHealthy) {
+                    colors.connected.copy(alpha = 0.08f)
+                } else {
+                    Color.Transparent
+                },
+            )
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -716,6 +746,8 @@ private fun NodeDropdown(
     Box {
         Row(
             modifier = Modifier
+                // 自适应宽度: 名字短时胶囊不硬撑满, 名字长时也不溢出屏幕。
+                .widthIn(min = 216.dp, max = 300.dp)
                 .clip(RoundedCornerShape(50))
                 .background(colors.pillBg)
                 .border(1.dp, colors.pillStroke, RoundedCornerShape(50))
@@ -730,8 +762,23 @@ private fun NodeDropdown(
                 color = colors.ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.width(200.dp),
+                modifier = Modifier.weight(1f),
             )
+            if (selectedNode != null) {
+                // 当前节点的 RTT 直接放进胶囊: 换节点是首页主路径,
+                // 「现在连着的多快」是决定下一个选谁的参照。
+                val (rtt, rttTint) = nodeLatencyDisplay(selectedNode)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = rtt,
+                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                    color = rttTint,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.width(6.dp))
+            } else {
+                Spacer(Modifier.width(8.dp))
+            }
             Text(
                 text = "▾",
                 style = MaterialTheme.typography.titleMedium,

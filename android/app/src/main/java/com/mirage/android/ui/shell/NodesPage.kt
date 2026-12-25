@@ -1,9 +1,9 @@
 package com.mirage.android.ui.shell
 
-import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -45,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -102,6 +103,8 @@ fun NodesPage(
             ActionChip(
                 label = stringResource(R.string.nodes_add),
                 modifier = Modifier.weight(1f),
+                // 主操作: 实心蓝底拉出层级, 一眼能认出「加节点」。
+                primary = true,
             ) { showNodeDialog(context, viewModel, null) }
             ActionChip(
                 label = stringResource(
@@ -124,6 +127,8 @@ fun NodesPage(
                 ),
                 modifier = Modifier.weight(1f),
                 toggleLike = true,
+                // 开/关状态直接画在芯片上, 不必读文字就知道现在是否自动优选。
+                active = autoSelect,
             ) { viewModel.toggleAutoSelect() }
             ActionChip(
                 label = stringResource(R.string.nodes_test_method_fmt, testMethod.uppercase()),
@@ -232,6 +237,7 @@ private fun NodeRow(
                 haptics.toggle()
                 onSelect()
             }
+            .semantics { this.selected = selected }
             .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -393,7 +399,8 @@ private fun LatencyBadge(node: Node, onTest: () -> Unit) {
     val (text, tint) = nodeLatencyDisplay(node)
     Text(
         text = text,
-        style = MaterialTheme.typography.labelLarge,
+        // tnum 等宽数字: 测速结果刷新时徽章宽度不跳。
+        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
         color = tint,
         maxLines = 1,
         modifier = Modifier
@@ -425,6 +432,8 @@ internal fun PageHeader(title: String) {
  * @param toggleLike 这个 chip 代表一个开关态（如「自动优选」）而不是一次动作。
  *   触感走 `toggle` 而非 `tap` —— 两者在 API 28 上是不同的常量，用户摸得出
  *   「我切了个状态」和「我按了个按钮」的区别。
+ * @param active [toggleLike] 为真时的开启态：淡蓝底 + 蓝字蓝边，开关一目了然。
+ * @param primary 主操作：实心蓝底 + 白字，把「加节点」从一排动作里拉出来。
  */
 @Composable
 internal fun ActionChip(
@@ -432,6 +441,8 @@ internal fun ActionChip(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     toggleLike: Boolean = false,
+    active: Boolean = false,
+    primary: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.mirage
@@ -443,6 +454,17 @@ internal fun ActionChip(
         animationSpec = motionAware(ShellMotion.press()),
         label = "chipScale",
     )
+    val chipBg = when {
+        primary -> colors.blue
+        active -> colors.accentTint
+        else -> colors.pillBg
+    }
+    val chipBorder = if (primary || active) colors.blue else colors.pillStroke
+    val chipText = when {
+        primary -> colors.onBlue
+        active -> colors.blue
+        else -> colors.ink
+    }
     Box(
         modifier = modifier
             .graphicsLayer {
@@ -451,8 +473,8 @@ internal fun ActionChip(
                 alpha = if (enabled) 1f else 0.5f
             }
             .clip(RoundedCornerShape(12.dp))
-            .background(colors.pillBg)
-            .border(1.dp, colors.pillStroke, RoundedCornerShape(12.dp))
+            .background(chipBg)
+            .border(1.dp, chipBorder, RoundedCornerShape(12.dp))
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -461,13 +483,14 @@ internal fun ActionChip(
                 if (toggleLike) haptics.toggle() else haptics.tap()
                 onClick()
             }
+            .semantics { if (toggleLike) this.selected = active }
             .padding(horizontal = 12.dp, vertical = 11.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
-            color = colors.ink,
+            color = chipText,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

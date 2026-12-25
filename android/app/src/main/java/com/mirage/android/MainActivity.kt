@@ -3,6 +3,7 @@ package com.mirage.android
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -124,8 +125,12 @@ class MainActivity : AppCompatActivity() {
             window.isNavigationBarContrastEnforced = false
         }
         val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.isAppearanceLightStatusBars = true
-        controller.isAppearanceLightNavigationBars = true
+        // 深色模式下系统栏图标须为浅色前景 (isAppearanceLight*Bars = false),
+        // 与 values-night/themes.xml 的 windowLightStatusBar=false 保持一致。
+        val isDark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        controller.isAppearanceLightStatusBars = !isDark
+        controller.isAppearanceLightNavigationBars = !isDark
 
         com.mirage.android.core.ConnectionOwnerResolver.init(applicationContext)
 

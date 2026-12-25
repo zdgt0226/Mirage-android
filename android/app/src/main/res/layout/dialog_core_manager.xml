@@ -28,7 +28,7 @@
             android:id="@+id/tvDeviceAbi"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:textColor="#64748B"
+            android:textColor="@color/meow_ink_secondary"
             android:textSize="11sp"
             tools:text="设备: arm64-v8a" />
     </LinearLayout>
@@ -38,7 +38,7 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
         android:text="@string/core_mgr_desc"
-        android:textColor="#64748B"
+        android:textColor="@color/meow_ink_secondary"
         android:textSize="12sp" />
 
     <!-- 当前运行内核卡片 -->
@@ -47,7 +47,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="10dp"
-        app:cardBackgroundColor="#0A0077CC"
+        app:cardBackgroundColor="@color/node_row_selected"
         app:cardCornerRadius="10dp"
         app:strokeColor="@color/meow_blue">
 
@@ -80,7 +80,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
-                android:textColor="#334155"
+                android:textColor="@color/meow_ink"
                 android:textSize="11sp"
                 tools:text="mirage-core 0.1.0 / vendored v0.9.2" />
         </LinearLayout>
@@ -134,7 +134,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             app:indicatorColor="@color/meow_blue"
-            app:trackColor="#E2E8F0"
+            app:trackColor="@color/pill_stroke"
             app:trackCornerRadius="4dp" />
     </LinearLayout>
 
@@ -155,7 +155,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="@string/core_mgr_source"
-            android:textColor="#64748B"
+            android:textColor="@color/meow_ink_secondary"
             android:textSize="12sp" />
 
         <TextView
