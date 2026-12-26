@@ -1507,12 +1507,22 @@ async fn udp_flow_direct(
     source: crate::direct::DecisionSource,
 ) -> Option<tokio::sync::mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>> {
     let is_fake = engine.is_fake_ip(&key.dst);
-    let target_ip = if is_fake {
+    let (target_ip, target_kind) = if is_fake {
         if let Some(ref dom) = reverse_domain {
-            match crate::tun::tcp::resolve_direct_target(dom, source).await {
-                crate::tun::tcp::DirectTarget::Ip(real_ip) => real_ip,
-                crate::tun::tcp::DirectTarget::RouterIp(router_ip) => router_ip,
+            let (target, kind) = crate::tun::tcp::resolve_direct_target_kind(dom, source).await;
+            match target {
+                crate::tun::tcp::DirectTarget::Ip(real_ip) => (real_ip, kind),
+                crate::tun::tcp::DirectTarget::RouterIp(router_ip) => (router_ip, kind),
                 crate::tun::tcp::DirectTarget::FallbackProxy => {
+                    if source == crate::direct::DecisionSource::GlobalMode {
+                        // 防御兜底: resolve_direct_target_kind 在全局直连模式下只会返回
+                        // Ip 或 Drop, 绝不返回 FallbackProxy; 若意外到达也绝不回退代理。
+                        warn!(
+                            "[TUN-UDP/direct] 全局直连 UDP 域名 [{}] 意外命中 FallbackProxy, 丢弃 (禁止回退代理)",
+                            dom
+                        );
+                        return None;
+                    }
                     if source == crate::direct::DecisionSource::Default {
                         warn!(
                             "[TUN-UDP/direct] UDP 域名 [{}] 命中 Default Direct 规则，因属于未收录/非明确国内域名，触发防泄露降级策略转走隧道代理",
@@ -1525,7 +1535,14 @@ async fn udp_flow_direct(
                     return Some(rx);
                 }
                 crate::tun::tcp::DirectTarget::Drop => {
-                    warn!("[TUN-UDP/direct] 局域网 UDP 域名 [{}] 无法解析出私有地址，丢弃 (禁止外发内网主机名)", dom);
+                    if source == crate::direct::DecisionSource::GlobalMode {
+                        warn!(
+                            "[TUN-UDP/direct] 全局直连 UDP 域名 [{}] 真实解析失败或超时, 丢弃 (禁止回退代理)",
+                            dom
+                        );
+                    } else {
+                        warn!("[TUN-UDP/direct] 局域网 UDP 域名 [{}] 无法解析出私有地址，丢弃 (禁止外发内网主机名)", dom);
+                    }
                     return None;
                 }
             }
@@ -1537,14 +1554,26 @@ async fn udp_flow_direct(
             return None;
         }
     } else {
-        key.dst
+        (key.dst, crate::tun::tcp::DirectTargetKind::Public)
     };
 
-    // 方案 D (双重置信校验):
-    if crate::direct::is_private_ip(target_ip) || crate::direct::is_cn_ip(target_ip) {
-        // 私有局域网 IP / 国内 IP 直连
-    } else if is_fake {
-        debug!("[TUN-UDP/direct] 方案D双重置信拦截: UDP 域名 [{:?}] 本地解析 IP ({}) 属于非国内 IP，转走隧道代理", reverse_domain, target_ip);
+    // 方案 D (双重置信校验 + Fake-IP SSRF 防线, 与 TCP 路径共用同一裁决):
+    // Fake-IP 域名连接时, 仅显式局域网/路由器域名解析 (Lan 来源) 允许私有 IP 直连;
+    // Public 来源在 Rule 模式下必须为可信国内公网 IP; 全局直连模式放行任意合法
+    // 公网 IP, 但仍严禁私有/回环/Fake-IP。
+    if !crate::tun::tcp::plan_d_allows_direct(is_fake, target_kind, target_ip, source) {
+        if source == crate::direct::DecisionSource::GlobalMode {
+            // 全局直连模式: 绝不回退代理 (否则违背「全局直连」语义), 直接丢弃本流。
+            warn!(
+                "[TUN-UDP/direct] 全局直连拦截非公网目标: UDP 域名 [{:?}] 解析 IP ({}) 为私有/回环/Fake-IP, 丢弃 (禁止回退代理)",
+                reverse_domain, target_ip
+            );
+            return None;
+        }
+        debug!(
+            "[TUN-UDP/direct] 方案D双重置信拦截: UDP 域名 [{:?}] 本地解析 IP ({}) 不属于可信直连目标，转走隧道代理",
+            reverse_domain, target_ip
+        );
         return Some(rx);
     }
 

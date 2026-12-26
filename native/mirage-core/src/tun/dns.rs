@@ -306,6 +306,12 @@ fn classify_upstream_answer(ip_addr: std::net::IpAddr) -> AnswerVerdict {
     if crate::direct::is_private_ip(ip_addr) {
         return AnswerVerdict::Bogon;
     }
+    // Fake-IP 虚拟网段 (198.18.0.0/15) 是本模块的虚拟地址池: 上游应答命中该网段
+    // 说明查询被环回至本模块 Fake-IP 应答或遭投毒注入, 与 Bogon 同等丢弃
+    // (is_private_ip 对 Fake-IP 返回 false, 必须在此显式拦截)。
+    if crate::direct::is_fake_ip(ip_addr) {
+        return AnswerVerdict::Bogon;
+    }
     if crate::direct::is_trustworthy_cn_answer(ip_addr) {
         AnswerVerdict::Cn
     } else {
@@ -356,7 +362,14 @@ fn parse_a_answer(buf: &[u8], qname_len: usize) -> Option<[u8; 4]> {
 
 use tokio::sync::watch;
 
-type FlightMap = StdMutex<HashMap<String, watch::Receiver<Option<std::net::Ipv4Addr>>>>;
+/// Single-Flight 共享解析结果: (真实公网 IP, 是否可信中国大陆公网 IP)。
+/// - `None`: 解析失败 / 超时 / 负应答 / Bogon 丢弃;
+/// - `Some((ip, true))`: 可信国内公网 IP (任何模式均可作直连目标);
+/// - `Some((ip, false))`: 境外公网 IP (仅全局直连模式可作直连目标;
+///   Rule 模式过滤为 None, 切回 Rule 后绝不会把境外域名误学成国内直连)。
+type FlightValue = Option<(std::net::Ipv4Addr, bool)>;
+
+type FlightMap = StdMutex<HashMap<String, watch::Receiver<FlightValue>>>;
 fn flight_map() -> &'static FlightMap {
     static F: OnceLock<FlightMap> = OnceLock::new();
     F.get_or_init(|| StdMutex::new(HashMap::new()))
@@ -368,7 +381,7 @@ fn flight_map() -> &'static FlightMap {
 /// 避免 clear_direct_cache 后新发起方插入的同名条目被旧 guard 误删。
 struct FlightGuard {
     domain: String,
-    rx: watch::Receiver<Option<std::net::Ipv4Addr>>,
+    rx: watch::Receiver<FlightValue>,
 }
 
 impl Drop for FlightGuard {
@@ -382,19 +395,55 @@ impl Drop for FlightGuard {
     }
 }
 
-/// 异步向上游查询真实 IP (带 Single-Flight 防击穿并发聚合、双上游竞速与内存高速缓存)。
-pub async fn resolve_upstream(domain: &str) -> Option<std::net::Ipv4Addr> {
-    let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
-    resolve_upstream_with(&domain_clean, || resolve_upstream_internal(&domain_clean)).await
+/// 按调用方语义过滤 Single-Flight 解析结果:
+/// - Bogon (私有/保留/Bogon 投毒) 任何模式一律丢弃 (严守 SSRF 防线);
+/// - `any_public == false` (Rule 模式) 仅放行可信国内公网 IP (is_cn == true),
+///   境外公网 IP 过滤为 None;
+/// - `any_public == true` (全局直连模式) 额外放行境外公网 IP。
+fn filter_flight_value(value: &FlightValue, any_public: bool) -> Option<std::net::Ipv4Addr> {
+    let (ip, is_cn) = value.as_ref()?;
+    if classify_upstream_answer(std::net::IpAddr::V4(*ip)) == AnswerVerdict::Bogon {
+        return None;
+    }
+    if *is_cn || any_public {
+        Some(*ip)
+    } else {
+        None
+    }
 }
 
-pub(crate) async fn resolve_upstream_with<F, Fut>(
+/// 异步向上游查询真实 IP (带 Single-Flight 防击穿并发聚合、双上游竞速与内存高速缓存)。
+/// 仅返回可信中国大陆公网 IP ([`AnswerVerdict::Cn`]); 境外公网 IP 仍以
+/// is_direct=false 写入 direct_cache 并在此返回 None。
+pub async fn resolve_upstream(domain: &str) -> Option<std::net::Ipv4Addr> {
+    let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
+    resolve_upstream_shared(&domain_clean, false, || {
+        resolve_upstream_internal(&domain_clean)
+    })
+    .await
+}
+
+/// [全局直连模式专用] 异步向上游查询真实 IP: 与 [`resolve_upstream`] 不同,
+/// 境外公网 IP (NonCn 应答 / is_direct=false 缓存条目) 同样作为合法公网直连
+/// 目标返回; Bogon (私有/保留/投毒) 应答仍任何模式一律丢弃 (SSRF 防线)。
+/// ⚠️ 仅供 `DecisionSource::GlobalMode` (全局直连 mode 2) 数据面调用;
+/// Rule 模式调用此函数会破坏「境外域名绝不直连」的防泄露防线。
+pub async fn resolve_upstream_any_public(domain: &str) -> Option<std::net::Ipv4Addr> {
+    let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
+    resolve_upstream_shared(&domain_clean, true, || {
+        resolve_upstream_internal(&domain_clean)
+    })
+    .await
+}
+
+async fn resolve_upstream_shared<F, Fut>(
     domain: &str,
+    any_public: bool,
     resolver: F,
 ) -> Option<std::net::Ipv4Addr>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Option<std::net::Ipv4Addr>>,
+    Fut: std::future::Future<Output = FlightValue>,
 {
     let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
     // 1. 优先查高速缓存
@@ -402,8 +451,27 @@ where
         let map = direct_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ip, is_direct, at)) = map.get(&domain_clean) {
             if at.elapsed() < CACHE_TTL {
+                // Bogon 防线: 复检条目, 若为私有/保留/Bogon 地址一律丢弃
+                // (正常写入路径已先分类, 此处为防御性兜底)。
+                if classify_upstream_answer(std::net::IpAddr::V4(*ip)) == AnswerVerdict::Bogon {
+                    tracing::debug!(
+                        "[TUN-DNS] 直连 DNS 缓存条目复检为 Bogon, 丢弃: {} → {}",
+                        domain_clean,
+                        ip
+                    );
+                    return None;
+                }
                 if *is_direct {
                     tracing::debug!("[TUN-DNS] 命中直连 DNS 缓存: {} → {}", domain_clean, ip);
+                    return Some(*ip);
+                }
+                if any_public {
+                    // 全局直连模式: 非直连条目 (境外公网 IP) 也是合法公网直连目标
+                    tracing::debug!(
+                        "[TUN-DNS] 命中非直连公网缓存 (全局直连): {} → {}",
+                        domain_clean,
+                        ip
+                    );
                     return Some(*ip);
                 }
                 // 非直连条目 (境外公网 IP, 已确认非可信直连目标): 直接返回 None,
@@ -419,13 +487,15 @@ where
         return None;
     }
 
-    // 3. Single-Flight 并发防击穿: 若同一域名已有解析任务在进行，挂载监听其结果，避免重复发包
+    // 3. Single-Flight 并发防击穿: 若同一域名已有解析任务在进行，挂载监听其结果，避免重复发包。
+    //    通道传递 (IP, is_cn) 元组, 使 resolve_upstream 与 resolve_upstream_any_public
+    //    共享同一防击穿通道且按各自语义过滤互不污染。
     let (mut rx, guard, tx) = {
         let mut flights = flight_map().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing_rx) = flights.get(&domain_clean) {
             (existing_rx.clone(), None, None)
         } else {
-            let (tx, rx) = watch::channel(None);
+            let (tx, rx) = watch::channel::<FlightValue>(None);
             flights.insert(domain_clean.clone(), rx.clone());
             let guard = FlightGuard {
                 domain: domain_clean.clone(),
@@ -440,7 +510,8 @@ where
         if rx.borrow().is_none() {
             let _ = tokio::time::timeout(Duration::from_millis(1500), rx.changed()).await;
         }
-        return *rx.borrow();
+        // 等待方按自身语义过滤: Bogon 任何模式丢弃; Rule 模式过滤境外公网 IP
+        return filter_flight_value(&rx.borrow(), any_public);
     }
 
     // 发起者持有 guard: 若在此被 cancel / drop / panic，FlightGuard 会在 Drop 时自动将 domain 从 flight_map 中清理，杜绝泄漏
@@ -452,10 +523,43 @@ where
     }
     drop(guard);
 
-    result
+    // 发起者同样按自身语义过滤
+    filter_flight_value(&result, any_public)
 }
 
-async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
+/// 测试钩子 (Rule 模式语义): 允许注入自定义 resolver。
+/// resolver 返回的 IP 被视为已确认的可信直连目标透传 (与历史行为一致)。
+#[cfg(test)]
+pub(crate) async fn resolve_upstream_with<F, Fut>(
+    domain: &str,
+    resolver: F,
+) -> Option<std::net::Ipv4Addr>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<std::net::Ipv4Addr>>,
+{
+    resolve_upstream_shared(domain, false, || async move {
+        resolver().await.map(|ip| (ip, true))
+    })
+    .await
+}
+
+/// 测试钩子 (全局直连模式语义): 允许注入自定义 resolver 覆盖
+/// NonCn / Bogon 场景 (resolver 返回 (IP, is_cn) 元组)。
+#[cfg(test)]
+pub(crate) async fn resolve_upstream_any_public_with<F, Fut>(
+    domain: &str,
+    resolver: F,
+) -> Option<std::net::Ipv4Addr>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = FlightValue>,
+{
+    let domain_clean = domain.trim_end_matches('.').to_ascii_lowercase();
+    resolve_upstream_shared(&domain_clean, true, resolver).await
+}
+
+async fn resolve_upstream_internal(domain: &str) -> FlightValue {
     // [TUN-10] 入口记录缓存代次: 解析期间若发生 clear_direct_cache()
     // (切网/VPN 重连), 代次递增, 写缓存前校验不通过将放弃回写,
     // 防止旧网络的解析结果被写回新缓存。
@@ -582,11 +686,14 @@ async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
                                             start_time.elapsed().as_millis(),
                                             from
                                         );
-                                        return Some(direct_v4);
+                                        return Some((direct_v4, true));
                                     }
                                     AnswerVerdict::NonCn => {
-                                        // 境外公网 IP: 仅缓存为非直连 (供 is_dynamic_direct_domain
-                                        // 识别), 绝不可作为可信直连 IP 返回; 上层平滑回退代理。
+                                        // 境外公网 IP: 仅缓存为非直连 (is_direct=false, 供
+                                        // is_dynamic_direct_domain 识别, 切回 Rule 模式后绝不会
+                                        // 把境外域名误学成国内直连); 全局直连模式可经
+                                        // resolve_upstream_any_public 作直连目标, Rule 模式的
+                                        // resolve_upstream 则过滤为 None (上层平滑回退代理)。
                                         insert_direct_cache_with_gen(
                                             domain.to_string(),
                                             direct_v4,
@@ -598,7 +705,7 @@ async fn resolve_upstream_internal(domain: &str) -> Option<std::net::Ipv4Addr> {
                                             direct_v4,
                                             domain
                                         );
-                                        return None;
+                                        return Some((direct_v4, false));
                                     }
                                 }
                             }
@@ -1401,6 +1508,76 @@ mod tests {
         clear_direct_cache();
     }
 
+    /// [全局直连模式] resolve_upstream_any_public: NonCn (境外公网) IP 同样作为
+    /// 合法直连目标返回, 但缓存写入仍为 is_direct=false (切回 Rule 模式后境外
+    /// 域名绝不会误学成国内直连, direct_dns_lookup 与 resolve_upstream 仍拒绝);
+    /// Bogon (私有/回环/Fake-IP) 任何模式一律拒绝 (SSRF 防线)。
+    #[tokio::test]
+    async fn test_resolve_upstream_any_public_non_cn_and_bogon() {
+        let _guard = crate::direct::acquire_test_guard();
+        clear_direct_cache();
+
+        // 1. NonCn 境外公网 IP (RFC 5737 TEST-NET-3): any_public 正常返回
+        let non_cn = Ipv4Addr::new(203, 0, 113, 10);
+        let result = resolve_upstream_any_public_with("noncn.example.test", || {
+            std::future::ready(Some((non_cn, false)))
+        })
+        .await;
+        assert_eq!(result, Some(non_cn), "全局直连模式必须能解析出境外公网 IP");
+
+        // 2. 缓存写入语义: NonCn 分支以 is_direct=false 写入 (与生产路径一致)
+        insert_direct_cache("noncn-cached.example.test".to_string(), non_cn, false);
+        // Rule 模式 direct_dns_lookup 仍拒绝 (SSRF 防线)
+        assert_eq!(
+            direct_dns_lookup("noncn-cached.example.test"),
+            None,
+            "境外公网 IP 条目绝不可在 Rule 模式被当作直连目标返回"
+        );
+        // Rule 模式 resolve_upstream 仍拒绝 (且不重打上游)
+        let mut called = false;
+        let result_rule = resolve_upstream_with("noncn-cached.example.test", || {
+            called = true;
+            std::future::ready(None)
+        })
+        .await;
+        assert_eq!(result_rule, None);
+        assert!(
+            !called,
+            "非直连缓存条目命中后绝不可再触发上游重询 (防重询风暴)"
+        );
+
+        // 3. any_public 缓存快路径: 命中 is_direct=false 条目直接返回 (不重打上游)
+        let mut called2 = false;
+        let result_any = resolve_upstream_any_public_with("noncn-cached.example.test", || {
+            called2 = true;
+            std::future::ready(None)
+        })
+        .await;
+        assert_eq!(result_any, Some(non_cn));
+        assert!(
+            !called2,
+            "any_public 必须直接命中 is_direct=false 缓存条目, 不重打上游"
+        );
+
+        // 4. Bogon 拒绝: 私有/回环/Fake-IP 任何模式一律丢弃 (SSRF 防线)
+        for bogon in [
+            Ipv4Addr::new(127, 0, 0, 1),   // Loopback
+            Ipv4Addr::new(192, 168, 1, 1), // 私有局域网
+            Ipv4Addr::new(198, 18, 0, 1),  // Fake-IP 虚拟网段 (自环/投毒)
+        ] {
+            let result = resolve_upstream_any_public_with("bogon.example.test", || {
+                std::future::ready(Some((bogon, true)))
+            })
+            .await;
+            assert_eq!(
+                result, None,
+                "Bogon IP {bogon} 在全局直连模式下也必须被拒绝"
+            );
+        }
+
+        clear_direct_cache();
+    }
+
     /// [TUN-02] 上游 A 记录应答核心裁决 (纯函数): 私有/Bogon 投毒丢弃、
     /// 国内公网 IP 标直连、境外公网 IP 标非直连。
     #[test]
@@ -1413,6 +1590,7 @@ mod tests {
             [240, 0, 0, 1],    // Reserved/Bogon
             [192, 168, 1, 1],  // 私有局域网
             [169, 254, 10, 1], // Link-local
+            [198, 18, 0, 1],   // Fake-IP 虚拟网段 (自环/投毒注入)
         ] {
             let ip = IpAddr::V4(Ipv4Addr::from(octets));
             assert_eq!(

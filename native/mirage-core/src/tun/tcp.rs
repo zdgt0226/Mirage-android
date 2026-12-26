@@ -1105,10 +1105,11 @@ pub enum DirectTarget {
 /// 直连目标 IP 的来源分类 (方案 D 双重置信校验用, SSRF 防线):
 /// 区分「显式局域网/路由器域名解析」与「普通域名上游 DNS 解析」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectTargetKind {
+pub(crate) enum DirectTargetKind {
     /// 显式局域网/路由器域名解析 (RouterIp / 系统解析器的私有地址): 允许私有 IP 直连
     Lan,
-    /// 普通域名上游解析 (Ip): 必须为可信中国大陆公网 IP
+    /// 普通域名上游解析 (Ip): Rule 模式必须为可信中国大陆公网 IP;
+    /// 全局直连模式放行任意合法公网 IP (仍严禁私有/回环/Fake-IP)
     Public,
 }
 
@@ -1118,20 +1119,30 @@ enum DirectTargetKind {
 /// - 裸 IP 目标 (非 Fake-IP): 保持既有直连语义 (私有局域网/国内 IP, 以及
 ///   全局直连模式下用户显式授权直连的裸 IP)。
 /// - Fake-IP 域名连接: 仅显式局域网/路由器域名解析 ([`DirectTargetKind::Lan`]
-///   来源) 允许私有 IP 直连; 普通上游解析 ([`DirectTargetKind::Public`],
-///   含未来任何公网 DNS 私有 IP 泄露) 必须为可信中国大陆公网 IP (is_cn_ip),
-///   否则立即回退隧道代理 —— 绝不以 protect() socket 直连本机或内网。
-fn plan_d_allows_direct(
+///   来源) 允许私有 IP 直连; 普通上游解析 ([`DirectTargetKind::Public`]) 在
+///   Rule 模式下必须为可信中国大陆公网 IP (is_cn_ip), 否则立即回退隧道代理;
+///   全局直连模式 (DecisionSource::GlobalMode) 放行任意合法公网 IP, 但仍
+///   严禁私有/回环/Fake-IP —— 绝不以 protect() socket 直连本机或内网。
+pub(crate) fn plan_d_allows_direct(
     is_fake: bool,
     kind: DirectTargetKind,
     target_ip: std::net::IpAddr,
+    source: crate::direct::DecisionSource,
 ) -> bool {
     if !is_fake {
         return true;
     }
     match kind {
         DirectTargetKind::Lan => crate::direct::is_private_ip(target_ip),
-        DirectTargetKind::Public => crate::direct::is_cn_ip(target_ip),
+        DirectTargetKind::Public => {
+            if source == crate::direct::DecisionSource::GlobalMode {
+                // 全局直连模式: 放行任意合法公网 IP, 但仍严禁私有/回环/Fake-IP
+                // (SSRF 防线: 绝不以 protect() socket 直连本机或内网)。
+                !crate::direct::is_private_ip(target_ip) && !crate::direct::is_fake_ip(target_ip)
+            } else {
+                crate::direct::is_cn_ip(target_ip)
+            }
+        }
     }
 }
 
@@ -1143,8 +1154,17 @@ const LAN_RESOLVE_TIMEOUT_MS: u64 = 800;
 /// 纯函数，无 I/O: `resolve_direct_target` 与单元测试共用同一份判定，
 /// 确保「显式 Rule 直连不得因缺少端口/协议参数被误降级」(N1) 这类回归可被测试捕获。
 pub(crate) fn may_query_upstream(dom: &str, source: crate::direct::DecisionSource) -> bool {
-    // 已知境外域名与局域网域名: 任何来源都严禁向国内 DNS 查询 (防 GFW 投毒 + 防内网名外泄)
-    if crate::direct::is_known_non_cn_domain(dom) || crate::direct::is_lan_or_router_domain(dom) {
+    // 局域网域名: 任何来源都严禁向国内 DNS 查询 (防内网主机名外泄至公共 DNS)
+    if crate::direct::is_lan_or_router_domain(dom) {
+        return false;
+    }
+    // 全局直连模式: 用户显式授权全部流量直连, 已知境外域名同样必须解析
+    // 真实 IP (否则直连目标无解, 数据面只能静默回退代理)。
+    if source == crate::direct::DecisionSource::GlobalMode {
+        return true;
+    }
+    // 已知境外域名: 其余来源一律严禁向国内 DNS 查询 (防 GFW 投毒 + 防泄露)
+    if crate::direct::is_known_non_cn_domain(dom) {
         return false;
     }
     // 用户显式书写的 Direct 规则可能带端口/协议等复合条件，此处只有域名，
@@ -1154,7 +1174,7 @@ pub(crate) fn may_query_upstream(dom: &str, source: crate::direct::DecisionSourc
 
 /// 统一裁决 Fake-IP 直连域名应访问的真实目标 IP 或降级策略 (带来源分类,
 /// 供方案 D 双重置信校验使用)。
-async fn resolve_direct_target_kind(
+pub(crate) async fn resolve_direct_target_kind(
     dom: &str,
     source: crate::direct::DecisionSource,
 ) -> (DirectTarget, DirectTargetKind) {
@@ -1191,13 +1211,30 @@ async fn resolve_direct_target_kind(
         return (DirectTarget::Drop, DirectTargetKind::Lan);
     }
 
-    // 3. 兜底 Default 来源: 未命中显式规则且未被本地可信白名单收录，防泄露降级代理
+    // 3. 全局直连模式 (mode 2): 用户显式授权全部流量直连, 经上游解析任意合法
+    //    公网 IP (境外域名同样放行); 解析失败/超时返回 Drop 直接丢弃连接,
+    //    绝不返回 FallbackProxy 静默回退代理 (否则违背「全局直连」语义)。
+    if source == crate::direct::DecisionSource::GlobalMode {
+        if let Some(real_v4) = crate::tun::dns::resolve_upstream_any_public(dom).await {
+            return (
+                DirectTarget::Ip(std::net::IpAddr::V4(real_v4)),
+                DirectTargetKind::Public,
+            );
+        }
+        debug!(
+            "[TUN-TCP/direct] 全局直连域名 [{}] 真实解析失败或超时, 丢弃连接 (禁止回退代理)",
+            dom
+        );
+        return (DirectTarget::Drop, DirectTargetKind::Public);
+    }
+
+    // 4. 兜底 Default 来源: 未命中显式规则且未被本地可信白名单收录，防泄露降级代理
     if source == crate::direct::DecisionSource::Default {
         return (DirectTarget::FallbackProxy, DirectTargetKind::Public);
     }
 
-    // 4. 允许向上游国内 DNS 查询。走到这里的来源只可能是
-    //    Rule (用户显式直连) / CnDomain / DynamicLearned / GlobalMode (仅全局直连 mode 2)。
+    // 5. 允许向上游国内 DNS 查询。走到这里的来源只可能是
+    //    Rule (用户显式直连) / CnDomain / DynamicLearned。
     if may_query_upstream(dom, source) {
         if let Some(real_v4) = crate::tun::dns::resolve_upstream(dom).await {
             return (
@@ -1207,7 +1244,7 @@ async fn resolve_direct_target_kind(
         }
     }
 
-    // 5. 真实解析超时、无有效结果或被安全门控拦截，平滑回退代理
+    // 6. 真实解析超时、无有效结果或被安全门控拦截，平滑回退代理
     (DirectTarget::FallbackProxy, DirectTargetKind::Public)
 }
 
@@ -1366,9 +1403,46 @@ async fn relay_direct(
 
     // 方案 D (双重置信校验 + Fake-IP SSRF 防线, 详见 plan_d_allows_direct):
     // Fake-IP 域名连接时, 仅显式局域网/路由器域名解析 (Lan 来源) 允许私有 IP 直连;
-    // 普通上游解析 (Public 来源) 必须为可信中国大陆公网 IP, 否则立即回退隧道代理。
+    // 普通上游解析 (Public 来源) 在 Rule 模式下必须为可信中国大陆公网 IP, 否则立即
+    // 回退隧道代理; 全局直连模式放行任意合法公网 IP, 但仍严禁私有/回环/Fake-IP。
     // 哪怕未来出现任何公网 DNS 私有 IP 泄露, 也绝不会以 protect() socket 直连本机或内网。
-    if !plan_d_allows_direct(is_fake, target_kind, target_ip) {
+    if !plan_d_allows_direct(is_fake, target_kind, target_ip, source) {
+        if source == crate::direct::DecisionSource::GlobalMode {
+            // 全局直连模式: 解析目标为私有/回环/Fake-IP 时绝不回退代理 (否则违背
+            // 「全局直连」语义), 直接关闭连接让上层应用快速失败。
+            let target_name = direct_domain
+                .as_deref()
+                .map(|d| format!("{}:{}", d, dst.1))
+                .unwrap_or_else(|| format!("{}:{}", target_ip, dst.1));
+            let (cid, _, _, _) = crate::monitor::record_conn_start_with_app(
+                "TCP",
+                &target_name,
+                &target_ip.to_string(),
+                &matched_rule,
+                "DIRECT",
+                None,
+            );
+            if let Some(s) = src {
+                let s_ip = s.0;
+                let s_port = s.1;
+                let d_ip = dst.0;
+                let d_port = dst.1;
+                tokio::task::spawn_blocking(move || {
+                    if let Some(pkg) =
+                        crate::attribution::resolve_package(6, s_ip, s_port, d_ip, d_port)
+                    {
+                        crate::monitor::update_conn_app(cid, pkg);
+                    }
+                });
+            }
+            crate::monitor::record_conn_close(cid, 0, 0, "Global Direct Blocked Non-Public IP");
+            stream.close();
+            warn!(
+                "[TUN-TCP/direct] 全局直连拦截非公网目标: 域名 [{:?}] 解析 IP ({}) 为私有/回环/Fake-IP, 关闭连接 (禁止回退代理)",
+                direct_domain, target_ip
+            );
+            return;
+        }
         debug!(
             "[TUN-TCP/direct] 方案D双重置信拦截: 域名 [{:?}] 本地解析 IP ({}) 不属于可信直连目标，自动切换走隧道代理",
             direct_domain, target_ip
@@ -1473,9 +1547,9 @@ async fn relay_direct(
     let mut remote = match tokio::time::timeout(connect_timeout, sock.connect(addr)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            if is_raw_cn_ip || is_strict_cn {
+            if is_raw_cn_ip || is_strict_cn || source == crate::direct::DecisionSource::GlobalMode {
                 crate::monitor::record_conn_close(cid, 0, 0, "Direct Connect Failed");
-                debug!("[TUN-TCP/direct] 直连国内目标 {addr} 失败: {e}");
+                debug!("[TUN-TCP/direct] 直连目标 {addr} 失败: {e}");
                 return;
             }
             crate::monitor::record_conn_close(cid, 0, 0, "Connect Failed (Fallback Proxy)");
@@ -1492,10 +1566,10 @@ async fn relay_direct(
             .await;
         }
         Err(_) => {
-            if is_raw_cn_ip || is_strict_cn {
+            if is_raw_cn_ip || is_strict_cn || source == crate::direct::DecisionSource::GlobalMode {
                 crate::monitor::record_conn_close(cid, 0, 0, "Direct Connect Timeout");
                 debug!(
-                    "[TUN-TCP/direct] 直连国内目标 {addr} 握手超时 ({:?})",
+                    "[TUN-TCP/direct] 直连目标 {addr} 握手超时 ({:?})",
                     connect_timeout
                 );
                 return;
@@ -1931,6 +2005,22 @@ mod tests {
         // 静态国内白名单与国别 TLD: 无需 Rule 也放行
         assert!(may_query_upstream("bilibili.com", DecisionSource::CnDomain));
         assert!(may_query_upstream("example.cn", DecisionSource::CnDomain));
+
+        // 全局直连模式: 已知境外域名同样必须放行 (否则直连无解析目标, 静默回退代理)
+        assert!(
+            may_query_upstream("google.com", DecisionSource::GlobalMode),
+            "全局直连模式下已知境外域名必须允许上游解析"
+        );
+        assert!(may_query_upstream(
+            "telegram.org",
+            DecisionSource::GlobalMode
+        ));
+        // 局域网域名: GlobalMode 下同样严禁向公共 DNS 查询 (绝对守卫)
+        assert!(!may_query_upstream("nas.local", DecisionSource::GlobalMode));
+        assert!(!may_query_upstream(
+            "tplogin.cn",
+            DecisionSource::GlobalMode
+        ));
     }
 
     /// F1 回归防线: 无固定网关映射的内网域名 (.local/.lan/.corp/.home.arpa)
@@ -1979,14 +2069,15 @@ mod tests {
     /// 仅显式局域网/路由器域名解析 (Lan 来源) 允许私有 IP 直连。
     #[test]
     fn test_plan_d_fake_ip_private_ip_guard() {
-        // Fake-IP + 普通解析来源 (Public): 私有 IP 一律拦截 (SSRF 防线)
+        use crate::direct::DecisionSource;
+        // Fake-IP + 普通解析来源 (Public) + Rule 模式: 私有 IP 一律拦截 (SSRF 防线)
         for ip in [
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),   // Loopback
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),    // RFC 1918
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), // 私有局域网
         ] {
             assert!(
-                !plan_d_allows_direct(true, DirectTargetKind::Public, ip),
+                !plan_d_allows_direct(true, DirectTargetKind::Public, ip, DecisionSource::Rule),
                 "Fake-IP 普通解析来源的私有 IP {ip} 必须被方案 D 拦截回退代理"
             );
         }
@@ -1994,19 +2085,99 @@ mod tests {
         assert!(plan_d_allows_direct(
             true,
             DirectTargetKind::Public,
-            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))
+            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+            DecisionSource::Rule
         ));
         // Fake-IP + 显式局域网/路由器解析 (Lan): 私有 IP 允许直连
         assert!(plan_d_allows_direct(
             true,
             DirectTargetKind::Lan,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            DecisionSource::Rule
         ));
         // 裸 IP 目标 (非 Fake-IP): 保持既有直连语义
         assert!(plan_d_allows_direct(
             false,
             DirectTargetKind::Public,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            DecisionSource::Rule
+        ));
+    }
+
+    /// [全局直连模式] 方案 D 双重置信校验: GlobalMode 下 Public 来源放行任意
+    /// 合法公网 IP (含非 CN IP), 但仍严禁私有/回环/Fake-IP (SSRF 防线);
+    /// Lan 来源语义不变 (仅私有 IP 直连)。
+    #[test]
+    fn test_plan_d_global_mode_allows_public_blocks_private() {
+        use crate::direct::DecisionSource;
+        // GlobalMode + Public: 境外公网 IP (RFC 5737 TEST-NET-3) 放行
+        assert!(
+            plan_d_allows_direct(
+                true,
+                DirectTargetKind::Public,
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+                DecisionSource::GlobalMode
+            ),
+            "全局直连模式必须放行非 CN 公网 IP, 否则直连静默回退代理"
+        );
+        // GlobalMode + Public: 国内公网 IP 同样放行
+        assert!(plan_d_allows_direct(
+            true,
+            DirectTargetKind::Public,
+            IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+            DecisionSource::GlobalMode
+        ));
+        // GlobalMode + Public: 私有/回环/Fake-IP 一律拦截 (SSRF 防线)
+        for ip in [
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),      // Loopback
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),       // RFC 1918
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),    // 私有局域网
+            IpAddr::V4(Ipv4Addr::new(169, 254, 10, 1)),   // Link-local
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),     // Fake-IP 虚拟网段
+            IpAddr::V4(Ipv4Addr::new(198, 19, 255, 255)), // Fake-IP 边界
+        ] {
+            assert!(
+                !plan_d_allows_direct(
+                    true,
+                    DirectTargetKind::Public,
+                    ip,
+                    DecisionSource::GlobalMode
+                ),
+                "全局直连模式下 {ip} 为私有/回环/Fake-IP, 必须被方案 D 拦截"
+            );
+        }
+        // GlobalMode + Lan: 仅私有 IP 直连 (语义不变)
+        assert!(plan_d_allows_direct(
+            true,
+            DirectTargetKind::Lan,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            DecisionSource::GlobalMode
+        ));
+        assert!(!plan_d_allows_direct(
+            true,
+            DirectTargetKind::Lan,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            DecisionSource::GlobalMode
+        ));
+        // 裸 IP 目标 (非 Fake-IP): GlobalMode 同样保持既有直连语义
+        assert!(plan_d_allows_direct(
+            false,
+            DirectTargetKind::Public,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            DecisionSource::GlobalMode
+        ));
+        // 非 GlobalMode 来源: 境外公网 IP 仍被拦截 (原方案 D 逻辑完全不变)
+        assert!(!plan_d_allows_direct(
+            true,
+            DirectTargetKind::Public,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            DecisionSource::Rule
+        ));
+        assert!(!plan_d_allows_direct(
+            true,
+            DirectTargetKind::Public,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            DecisionSource::Default
         ));
     }
 
@@ -2043,6 +2214,60 @@ mod tests {
         assert_eq!(kind, DirectTargetKind::Lan);
 
         crate::tun::dns::clear_direct_cache();
+    }
+
+    /// [全局直连模式] resolve_direct_target_kind: GlobalMode 下经上游解析任意
+    /// 合法公网 IP (含境外域名); 解析失败/超时返回 Drop, 绝不返回 FallbackProxy
+    /// (否则静默回退代理, 违背「全局直连」语义)。局域网域名守卫不受影响。
+    #[tokio::test]
+    async fn test_resolve_direct_target_kind_global_mode() {
+        let _guard = crate::direct::acquire_test_guard();
+        crate::direct::set_outbound_mode(2);
+        crate::tun::dns::clear_direct_cache();
+
+        // 1. 非直连缓存条目 (is_direct=false, 境外公网 IP, 模拟 NonCn 分支写入):
+        //    GlobalMode 必须能取到真实 IP 作直连目标 (步骤 1 direct_dns_lookup
+        //    仅返回 is_direct==true, 故经 resolve_upstream_any_public 缓存快路径)
+        let foreign_ip = Ipv4Addr::new(203, 0, 113, 10); // RFC 5737 TEST-NET-3
+        crate::tun::dns::insert_direct_cache(
+            "global-foreign.example".to_string(),
+            foreign_ip,
+            false,
+        );
+        let (target, kind) = resolve_direct_target_kind(
+            "global-foreign.example",
+            crate::direct::DecisionSource::GlobalMode,
+        )
+        .await;
+        assert_eq!(target, DirectTarget::Ip(IpAddr::V4(foreign_ip)));
+        assert_eq!(kind, DirectTargetKind::Public);
+
+        // 2. 解析失败 (.example 保留 TLD 无委托, NXDOMAIN/超时均返回 None):
+        //    必须返回 Drop, 绝不返回 FallbackProxy
+        let (target_fail, kind_fail) = resolve_direct_target_kind(
+            "global-unresolvable.example",
+            crate::direct::DecisionSource::GlobalMode,
+        )
+        .await;
+        assert_eq!(
+            target_fail,
+            DirectTarget::Drop,
+            "全局直连模式解析失败必须丢弃, 绝不静默回退代理"
+        );
+        assert_eq!(kind_fail, DirectTargetKind::Public);
+
+        // 3. 局域网域名不受 GlobalMode 影响: 路由器管理域名仍返回网关 IP (Lan 来源)
+        let (target_lan, kind_lan) =
+            resolve_direct_target_kind("tplogin.cn", crate::direct::DecisionSource::GlobalMode)
+                .await;
+        assert_eq!(
+            target_lan,
+            DirectTarget::RouterIp(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
+        );
+        assert_eq!(kind_lan, DirectTargetKind::Lan);
+
+        crate::tun::dns::clear_direct_cache();
+        crate::direct::set_outbound_mode(0);
     }
 
     /// 半关闭续命防线 1: 只要进度计数器持续增长, 即使总时长超过 drain_idle 也继续排空 (Some)。

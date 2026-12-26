@@ -1270,17 +1270,19 @@ pub fn resolve_direct_domain(domain: &str) -> Option<IpAddr> {
 /// (彻底防御 DNS 泄露: 排除一切 Default 兜底、排除已知境外服务、仅放行显式直连/CN 列表/国别 TLD)
 pub fn should_resolve_upstream(domain: &str) -> bool {
     let d_lower = domain.trim_end_matches('.').to_ascii_lowercase();
-    if is_known_non_cn_domain(&d_lower) {
-        return false;
-    }
     if is_lan_or_router_domain(&d_lower) {
-        return false; // LAN 域名走默认网关 IP，禁止向公网查询
+        return false; // LAN 域名走默认网关 IP，禁止向公网查询 (任何模式的绝对守卫)
     }
     if get_outbound_mode() == 1 {
         return false; // 全局代理模式下静默，禁止向国内 DNS 查询 (N2)
     }
     if get_outbound_mode() == 2 {
-        return true; // 全局直连模式
+        // 全局直连模式: 已知境外域名同样必须解析真实 IP (否则直连目标无解，
+        // 数据面会静默回退代理，违背「全局直连」语义)。
+        return true;
+    }
+    if is_known_non_cn_domain(&d_lower) {
+        return false;
     }
     if d_lower.ends_with(".cn") || d_lower.ends_with(".xn--fiqs8s") {
         return true; // 中国顶级国别域名
@@ -2238,5 +2240,62 @@ mod tests {
             RuleAction::Block,
             "非法 JSON 被拒后, 此前已加载的规则必须保留"
         );
+    }
+
+    /// 全局直连模式 (mode 2) 回归防线: `should_resolve_upstream` 必须把
+    /// mode 2 判定提前到 `is_known_non_cn_domain` 之前, 否则已知境外域名
+    /// (google.com 等) 在直连模式下被禁止上游解析, 数据面只能静默回退代理。
+    #[test]
+    fn test_should_resolve_upstream_mode_matrix() {
+        let _guard = acquire_test_guard();
+        set_custom_rules(r#"{"rules":[],"default_action":"proxy"}"#);
+
+        // ── Mode 0 (Rule): 防泄露逻辑完全不变 ──
+        set_outbound_mode(0);
+        // 已知境外域名: 严禁向国内上游 DNS 查询 (防 GFW 投毒 + 防泄露)
+        assert!(
+            !should_resolve_upstream("google.com"),
+            "Rule 模式下已知境外域名绝不可触发上游解析"
+        );
+        assert!(!should_resolve_upstream("www.youtube.com"));
+        // 国内域名与国别 TLD: 放行
+        assert!(should_resolve_upstream("bilibili.com"));
+        assert!(should_resolve_upstream("test.cn"));
+        // 局域网/路由器域名: 任何模式下绝不发往公网 DNS
+        assert!(!should_resolve_upstream("tplogin.cn"));
+        assert!(!should_resolve_upstream("nas.local"));
+
+        // ── Mode 1 (GlobalProxy): 全局静默, 禁止向国内 DNS 查询 (N2) ──
+        set_outbound_mode(1);
+        assert!(
+            !should_resolve_upstream("google.com"),
+            "全局代理模式不得向国内 DNS 查询境外域名"
+        );
+        assert!(
+            !should_resolve_upstream("bilibili.com"),
+            "全局代理模式不得向国内 DNS 查询国内域名"
+        );
+        // 局域网守卫依然最高优先
+        assert!(!should_resolve_upstream("tplogin.cn"));
+        assert!(!should_resolve_upstream("nas.local"));
+
+        // ── Mode 2 (GlobalDirect): 除局域网域名外全部放行 ──
+        set_outbound_mode(2);
+        assert!(
+            should_resolve_upstream("google.com"),
+            "全局直连模式下已知境外域名必须允许上游解析 (否则直连静默回退代理)"
+        );
+        assert!(should_resolve_upstream("www.youtube.com"));
+        assert!(should_resolve_upstream("bilibili.com"));
+        assert!(should_resolve_upstream("test.cn"));
+        // 局域网/路由器域名: 全局直连模式下同样绝不发往公网 DNS
+        assert!(
+            !should_resolve_upstream("tplogin.cn"),
+            "路由器管理域名在全局直连模式下也必须走本地网关, 禁止公网解析"
+        );
+        assert!(!should_resolve_upstream("nas.local"));
+
+        // 复原回默认模式
+        set_outbound_mode(0);
     }
 }
