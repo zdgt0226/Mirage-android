@@ -1080,8 +1080,10 @@ mod multi_outbound_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 串行化共享全局 direct 规则与 failover 节点列表的测试
     async fn resolve_outbound_pool_lazy_dedup_group_and_shutdown() {
         let _guard = crate::direct::acquire_test_guard();
+        let _failover_guard = crate::failover::acquire_test_guard();
         let primary_info = NodeInfo {
             tag: "proxy-443".to_string(),
             server: "203.0.113.10".to_string(),

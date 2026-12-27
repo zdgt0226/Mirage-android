@@ -170,17 +170,20 @@ pub fn escalate_backoff(current_sec: u32) -> u32 {
     current_sec.saturating_add(5).min(30)
 }
 
+/// 供本模块及跨模块测试（如 `engine::multi_outbound_tests`）串行化对进程级全局
+/// `NODES` / `POLICY` / 网络状态的读写，避免多线程并行 `cargo test` 互相覆盖。
+#[cfg(test)]
+pub(crate) fn acquire_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 本模块的状态是进程级全局（`NODES` / `POLICY` / 网络状态原子量），
-    /// cargo test 默认多线程并发会让用例互相覆盖。用一把测试锁串行化，
-    /// 而不是让断言去迁就并发——边界契约必须在确定状态下验证。
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn guard() -> std::sync::MutexGuard<'static, ()> {
-        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        acquire_test_guard()
     }
 
     #[test]
