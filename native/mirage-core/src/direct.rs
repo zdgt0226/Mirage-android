@@ -6,6 +6,8 @@
 //! - 多维度匹配: GeoSite, GeoIP, Domain (Suffix/Exact/Keyword/Regex), IP-CIDR, Port/Port-Range, Protocol (TCP/UDP)
 //! - 规则启用/禁用状态 (Enabled)
 //! - 首条命中即生效 (First Match Wins)
+//! - 策略指定出口节点 (规则可选 `target_node`, 仅 Proxy 动作生效)
+//! - 按地区自动优选组 (可选顶层 `node_groups`: Urltest 防抖优选 / Fallback 顺序回退)
 
 use std::net::IpAddr;
 use std::sync::{OnceLock, RwLock};
@@ -186,6 +188,39 @@ impl ConditionKind {
     }
 }
 
+/// 地区优选组模式 (对齐 Mirage-rs urltest/fallback 组语义的移动端裁剪)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupMode {
+    #[default]
+    Urltest,
+    Fallback,
+}
+
+impl GroupMode {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fallback" => GroupMode::Fallback,
+            _ => GroupMode::Urltest,
+        }
+    }
+}
+
+/// 按地区自动优选组配置 (懒加载轻量副池: 仅当流量实际命中时才按需建池,
+/// 未命中节点 0 Socket、0 内存、0 心跳)。
+#[derive(Debug, Clone)]
+pub struct NodeGroupConfig {
+    pub name: String,
+    pub mode: GroupMode,
+    /// 显式勾选的节点名称列表 (按顺序)
+    pub nodes: Vec<String>,
+    /// 可选正则过滤节点名 (如 "(?i)jp|日本"), 编译失败安全忽略为 None
+    pub filter_raw: String,
+    pub filter: Option<regex::Regex>,
+    /// Urltest 防抖容差 (毫秒, 缺省或为 0 时回落 50)
+    pub tolerance_ms: u64,
+}
+
 /// 复合规则实体
 #[derive(Debug, Clone)]
 pub struct CompositeRule {
@@ -195,6 +230,9 @@ pub struct CompositeRule {
     pub logic: MatchLogic,
     pub conditions: Vec<ConditionKind>,
     pub action: RuleAction,
+    /// 策略指定出口节点 (可选 JSON 字段 `"target_node"`):
+    /// 仅 `action == Proxy` 时保留, 其他动作与空/纯空白一律归一为 `None`。
+    pub target_node: Option<String>,
 }
 
 impl CompositeRule {
@@ -235,6 +273,8 @@ impl CompositeRule {
 pub struct RouterStore {
     pub rules: Vec<CompositeRule>,
     pub default_action: RuleAction,
+    /// 按地区自动优选组 (键 = `name.trim()`; 查找另支持忽略大小写, 见 [`get_node_group`])
+    pub node_groups: std::collections::HashMap<String, NodeGroupConfig>,
 }
 
 fn router_store() -> &'static RwLock<RouterStore> {
@@ -770,13 +810,17 @@ pub enum DecisionSource {
     Default,
 }
 
-/// 综合决策请求的目标动作、决策来源与匹配细节 (用于准确路由执行与防泄露安全降级)
-pub fn route_decision_sourced(
+/// 综合决策请求的目标动作、决策来源、匹配细节与策略指定出口节点。
+///
+/// 第 4 个返回值仅当 Rule 模式下命中配置了 `target_node` 的 `Proxy` 规则时为
+/// `Some(target)`; `GlobalProxy` / `GlobalDirect` / 默认兜底 / Direct / Block
+/// 一律返回 `None` (数据面走默认主池)。
+pub fn route_decision_full(
     domain: Option<&str>,
     ip: Option<IpAddr>,
     port: Option<u16>,
     protocol: Option<&str>,
-) -> (RuleAction, DecisionSource, String) {
+) -> (RuleAction, DecisionSource, String, Option<String>) {
     // 0. 私有 IP / 局域网主机与路由器后台域名内置本地直连 (最高保护，任何模式均不破坏 LAN)
     if let Some(ip_addr) = ip {
         // 拦截发往 Mirage 本地 DNS 虚拟地址 (198.19.0.53) 的 TCP 请求 (如 Android 14/15/16 DoT 853 端口探测)
@@ -786,6 +830,7 @@ pub fn route_decision_sourced(
                 RuleAction::Block,
                 DecisionSource::Lan,
                 "Block: Local DNS Virtual IP TCP".to_string(),
+                None,
             );
         }
         if is_private_ip(ip_addr) {
@@ -793,6 +838,7 @@ pub fn route_decision_sourced(
                 RuleAction::Direct,
                 DecisionSource::Lan,
                 "Private IP (LAN)".to_string(),
+                None,
             );
         }
     }
@@ -802,6 +848,7 @@ pub fn route_decision_sourced(
                 RuleAction::Direct,
                 DecisionSource::Lan,
                 "Router / LAN Domain".to_string(),
+                None,
             );
         }
     }
@@ -813,12 +860,14 @@ pub fn route_decision_sourced(
             RuleAction::Proxy,
             DecisionSource::GlobalMode,
             "Global Proxy Override".to_string(),
+            None,
         );
     } else if mode == 2 {
         return (
             RuleAction::Direct,
             DecisionSource::GlobalMode,
             "Global Direct Override".to_string(),
+            None,
         );
     }
 
@@ -840,10 +889,21 @@ pub fn route_decision_sourced(
                 }
             }
             record_rule_hit(&rule.id, &rule.name, rule.action.as_str());
+            // 策略指定出口节点: 仅 Proxy 动作携带 (解析阶段已归一, 此处再防御性过滤空白)
+            let target_node = if rule.action == RuleAction::Proxy {
+                rule.target_node
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            } else {
+                None
+            };
             return (
                 rule.action,
                 DecisionSource::Rule,
                 format!("Rule: {}", rule.name),
+                target_node,
             );
         }
     }
@@ -855,6 +915,7 @@ pub fn route_decision_sourced(
                 RuleAction::Direct,
                 DecisionSource::CnDomain,
                 "CN Domain (Direct)".to_string(),
+                None,
             );
         }
         if let Some(true) = crate::tun::dns::is_dynamic_direct_domain(dom) {
@@ -862,6 +923,7 @@ pub fn route_decision_sourced(
                 RuleAction::Direct,
                 DecisionSource::DynamicLearned,
                 "Dynamic CN Domain (Learned)".to_string(),
+                None,
             );
         }
         // 注意: 若动态学习为 Some(false) 或 None，不在此短路阻断，平滑落入第 4 步 CN IP 强证据判定
@@ -874,6 +936,7 @@ pub fn route_decision_sourced(
                 RuleAction::Direct,
                 DecisionSource::CnIp,
                 "CN IP (Direct)".to_string(),
+                None,
             );
         }
     }
@@ -892,13 +955,28 @@ pub fn route_decision_sourced(
             RuleAction::Proxy,
             DecisionSource::Rule,
             "Rule: Fake-IP 虚拟网段代理保护 (系统保护)".to_string(),
+            None,
         );
     }
     (
         action,
         DecisionSource::Default,
         format!("Default {:?}", action),
+        None,
     )
+}
+
+/// 综合决策请求的目标动作、决策来源与匹配细节 (用于准确路由执行与防泄露安全降级)。
+/// 委托 [`route_decision_full`], 丢弃第 4 元策略指定出口节点, 100% 向后兼容旧三元组接口。
+pub fn route_decision_sourced(
+    domain: Option<&str>,
+    ip: Option<IpAddr>,
+    port: Option<u16>,
+    protocol: Option<&str>,
+) -> (RuleAction, DecisionSource, String) {
+    let (action, source, matched_rule, _target_node) =
+        route_decision_full(domain, ip, port, protocol);
+    (action, source, matched_rule)
 }
 
 /// 综合决策请求的目标动作 (支持传入 域名、IP、端口、协议)
@@ -1037,14 +1115,22 @@ pub fn strip_and_inject_rules(raw_rules_json: &str) -> String {
             }
 
             if !valid_conditions.is_empty() {
-                clean_rules.push(serde_json::json!({
+                let mut cleaned = serde_json::json!({
                     "id": if id.is_empty() { format!("user_rule_{idx}") } else { id.to_string() },
                     "name": name,
                     "enabled": enabled,
                     "action": action,
                     "logic": logic,
                     "conditions": valid_conditions
-                }));
+                });
+                // 透传策略指定出口节点 (可选字段): trim 与非 Proxy 归一由 set_custom_rules 执行
+                if let Some(tn) = item.get("target_node").and_then(|x| x.as_str()) {
+                    let tn = tn.trim();
+                    if !tn.is_empty() {
+                        cleaned["target_node"] = serde_json::Value::String(tn.to_string());
+                    }
+                }
+                clean_rules.push(cleaned);
             }
         }
     }
@@ -1061,10 +1147,18 @@ pub fn strip_and_inject_rules(raw_rules_json: &str) -> String {
         ]
     }));
 
-    let result = serde_json::json!({
-        "rules": clean_rules,
-        "default_action": default_action
-    });
+    // 透传按地区自动优选组 (可选顶层字段): 解析与校验由 set_custom_rules 执行
+    let result = match parsed.get("node_groups").and_then(|g| g.as_array()) {
+        Some(groups) => serde_json::json!({
+            "rules": clean_rules,
+            "default_action": default_action,
+            "node_groups": groups.clone()
+        }),
+        None => serde_json::json!({
+            "rules": clean_rules,
+            "default_action": default_action
+        }),
+    };
 
     serde_json::to_string(&result).unwrap_or_else(|_| raw_rules_json.to_string())
 }
@@ -1149,6 +1243,16 @@ pub fn set_custom_rules(json: &str) -> bool {
             }
 
             if !conditions.is_empty() {
+                // 策略指定出口节点 (可选): 仅 Proxy 动作保留; 空/纯空白归一为 None
+                let target_node = if action == RuleAction::Proxy {
+                    item.get("target_node")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                } else {
+                    None
+                };
                 new_rules.push(CompositeRule {
                     id,
                     name,
@@ -1156,8 +1260,73 @@ pub fn set_custom_rules(json: &str) -> bool {
                     logic,
                     conditions,
                     action,
+                    target_node,
                 });
             }
+        }
+    }
+
+    // ── 解析按地区自动优选组 (可选顶层字段; 旧 JSON 无此字段时为空, 向后兼容) ──
+    let mut new_groups: std::collections::HashMap<String, NodeGroupConfig> =
+        std::collections::HashMap::new();
+    if let Some(arr) = v.get("node_groups").and_then(|a| a.as_array()) {
+        for g in arr {
+            // 跳过 name 为空的项
+            let name = g
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let mode = g
+                .get("mode")
+                .and_then(|x| x.as_str())
+                .map(GroupMode::from_str)
+                .unwrap_or_default();
+            let nodes = g
+                .get("nodes")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let filter_raw = g
+                .get("filter")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            // 正则编译失败安全忽略为 None (不因非法正则拒收整组配置)
+            let filter = if filter_raw.is_empty() {
+                None
+            } else {
+                regex::Regex::new(&filter_raw).ok()
+            };
+            // tolerance_ms: 缺省或为 0 时回落 50 (Urltest 防抖默认容差)
+            let tolerance_ms = g
+                .get("tolerance_ms")
+                .and_then(|x| x.as_u64())
+                .filter(|t| *t > 0)
+                .unwrap_or(50);
+            new_groups.insert(
+                name.clone(),
+                NodeGroupConfig {
+                    name,
+                    mode,
+                    nodes,
+                    filter_raw,
+                    filter,
+                    tolerance_ms,
+                },
+            );
         }
     }
 
@@ -1174,12 +1343,97 @@ pub fn set_custom_rules(json: &str) -> bool {
     let mut store = router_store().write().unwrap_or_else(|e| e.into_inner());
     store.rules = new_rules;
     store.default_action = default_action;
+    store.node_groups = new_groups;
     debug!(
-        "[ROUTER] 路由规则已更新 (共 {} 条规则, 默认动作: {:?})",
+        "[ROUTER] 路由规则已更新 (共 {} 条规则, {} 个节点分组, 默认动作: {:?})",
         store.rules.len(),
+        store.node_groups.len(),
         store.default_action
     );
     true
+}
+
+/// 按名称查找地区优选组配置: 优先 `name.trim()` 精确匹配, 其次忽略大小写匹配。
+pub fn get_node_group(name: &str) -> Option<NodeGroupConfig> {
+    let key = name.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let store = router_store().read().unwrap_or_else(|e| e.into_inner());
+    if let Some(g) = store.node_groups.get(key) {
+        return Some(g.clone());
+    }
+    store
+        .node_groups
+        .values()
+        .find(|g| g.name.eq_ignore_ascii_case(key))
+        .cloned()
+}
+
+/// 节点展示名: 优先 `name`; name 为空时用 URI 解析出的 `host:port` (解析失败返回空串)。
+pub fn node_display_name(entry: &crate::failover::NodeEntry) -> String {
+    let name = entry.name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    match crate::node_uri::NodeUri::parse(&entry.uri) {
+        Ok(u) => format!("{}:{}", u.host, u.port),
+        Err(_) => String::new(),
+    }
+}
+
+/// 在节点清单中按名称匹配单个节点: `entry.name` 忽略大小写比较;
+/// 若节点名为空则改比 URI 解析出的 `host:port`。
+pub fn match_node_by_name<'a>(
+    nodes: &'a [crate::failover::NodeEntry],
+    want: &str,
+) -> Option<&'a crate::failover::NodeEntry> {
+    let want = want.trim();
+    if want.is_empty() {
+        return None;
+    }
+    nodes.iter().find(|e| {
+        let name = e.name.trim();
+        if !name.is_empty() {
+            name.eq_ignore_ascii_case(want)
+        } else {
+            crate::node_uri::NodeUri::parse(&e.uri)
+                .ok()
+                .is_some_and(|u| format!("{}:{}", u.host, u.port).eq_ignore_ascii_case(want))
+        }
+    })
+}
+
+/// 解析分组成员: 先按 `group.nodes` 顺序在 `all_nodes` 中匹配 (名称忽略大小写,
+/// 节点名为空时比 `host:port`); 再若 `group.filter` 为 `Some`, 按 `all_nodes` 顺序
+/// 补充展示名命中正则的节点; 整个结果按 `entry.uri` 去重并保持顺序。
+pub fn resolve_group_members(
+    group: &NodeGroupConfig,
+    all_nodes: &[crate::failover::NodeEntry],
+) -> Vec<crate::failover::NodeEntry> {
+    let mut out: Vec<crate::failover::NodeEntry> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. 显式勾选的节点 (按顺序)
+    for want in &group.nodes {
+        if let Some(entry) = match_node_by_name(all_nodes, want) {
+            if seen.insert(entry.uri.clone()) {
+                out.push(entry.clone());
+            }
+        }
+    }
+
+    // 2. 正则过滤补充 (按 all_nodes 顺序; 非法正则在解析阶段已安全忽略为 None)
+    if let Some(re) = &group.filter {
+        for entry in all_nodes {
+            let display = node_display_name(entry);
+            if !display.is_empty() && re.is_match(&display) && seen.insert(entry.uri.clone()) {
+                out.push(entry.clone());
+            }
+        }
+    }
+
+    out
 }
 
 fn parse_condition_kind(kind: &str, pattern: &str) -> Option<ConditionKind> {
@@ -2297,5 +2551,101 @@ mod tests {
 
         // 复原回默认模式
         set_outbound_mode(0);
+    }
+
+    /// 策略指定出口节点 + 地区优选组解析、向后兼容与成员合并去重测试。
+    #[test]
+    fn test_target_node_and_node_groups_routing() {
+        let _guard = acquire_test_guard();
+        set_outbound_mode(0);
+
+        // 1. 向后兼容: 无 target_node / node_groups 的旧 JSON 照常解析
+        assert!(set_custom_rules(
+            r#"{"default_action":"proxy","rules":[{"id":"r_legacy","name":"Legacy","enabled":true,"action":"proxy","logic":"OR","conditions":[{"type":"domain_suffix","pattern":"legacy.example"}]}]}"#
+        ));
+        let (act, _, _, tgt) =
+            route_decision_full(Some("a.legacy.example"), None, Some(443), Some("tcp"));
+        assert_eq!(act, RuleAction::Proxy);
+        assert_eq!(tgt, None);
+        assert!(get_node_group("不存在").is_none());
+
+        // 2. 新格式: target_node + node_groups (含非法正则容错)
+        assert!(set_custom_rules(
+            r#"{
+                "default_action":"proxy",
+                "rules":[
+                    {"id":"r_ai","name":"AI","enabled":true,"action":"proxy","target_node":"group:美国优选","logic":"OR","conditions":[{"type":"domain_suffix","pattern":"ai.example"}]},
+                    {"id":"r_media","name":"Media","enabled":true,"action":"proxy","target_node":"JP-Tokyo","logic":"OR","conditions":[{"type":"domain_suffix","pattern":"media.example"}]},
+                    {"id":"r_dir","name":"DirectIgnored","enabled":true,"action":"direct","target_node":"ShouldBeIgnored","logic":"OR","conditions":[{"type":"domain_suffix","pattern":"dir.example"}]}
+                ],
+                "node_groups":[
+                    {"name":"美国优选","mode":"urltest","nodes":["US-Manual"],"filter":"(?i)us|美国","tolerance_ms":80},
+                    {"name":"坏正则组","mode":"fallback","nodes":["JP-Tokyo"],"filter":"[invalid","tolerance_ms":0}
+                ]
+            }"#
+        ));
+
+        // Rule 模式返回 target_node (Direct 规则忽略 target_node)
+        let (act_ai, src_ai, _, tgt_ai) =
+            route_decision_full(Some("chat.ai.example"), None, Some(443), Some("tcp"));
+        assert_eq!(act_ai, RuleAction::Proxy);
+        assert_eq!(src_ai, DecisionSource::Rule);
+        assert_eq!(tgt_ai.as_deref(), Some("group:美国优选"));
+
+        let (_, _, _, tgt_media) =
+            route_decision_full(Some("vid.media.example"), None, Some(443), Some("tcp"));
+        assert_eq!(tgt_media.as_deref(), Some("JP-Tokyo"));
+
+        let (act_dir, _, _, tgt_dir) =
+            route_decision_full(Some("x.dir.example"), None, Some(443), Some("tcp"));
+        assert_eq!(act_dir, RuleAction::Direct);
+        assert_eq!(tgt_dir, None, "非 Proxy 动作必须忽略 target_node");
+
+        // GlobalProxy / GlobalDirect 模式均不返回单条规则的 target_node
+        set_outbound_mode(1);
+        let (act_gp, _, _, tgt_gp) =
+            route_decision_full(Some("chat.ai.example"), None, Some(443), Some("tcp"));
+        assert_eq!(act_gp, RuleAction::Proxy);
+        assert_eq!(tgt_gp, None);
+        set_outbound_mode(2);
+        let (act_gd, _, _, tgt_gd) =
+            route_decision_full(Some("chat.ai.example"), None, Some(443), Some("tcp"));
+        assert_eq!(act_gd, RuleAction::Direct);
+        assert_eq!(tgt_gd, None);
+        set_outbound_mode(0);
+
+        // 3. 分组成员解析: 显式 nodes + 正则 filter 合并去重保序 + 非法正则容错
+        let all_nodes = vec![
+            crate::failover::NodeEntry {
+                uri: "mirage://p@203.0.113.1:443?sni=example.com".to_string(),
+                name: "JP-Tokyo".to_string(),
+            },
+            crate::failover::NodeEntry {
+                uri: "mirage://p@203.0.113.2:443?sni=example.com".to_string(),
+                name: "US-Manual".to_string(),
+            },
+            crate::failover::NodeEntry {
+                uri: "mirage://p@203.0.113.3:443?sni=example.com".to_string(),
+                name: "美国-西海岸".to_string(),
+            },
+            crate::failover::NodeEntry {
+                uri: "mirage://p@203.0.113.4:443?sni=example.com".to_string(),
+                name: "us-east".to_string(),
+            },
+        ];
+        let us_group = get_node_group("美国优选").expect("美国优选组存在");
+        assert_eq!(us_group.mode, GroupMode::Urltest);
+        assert_eq!(us_group.tolerance_ms, 80);
+        let members = resolve_group_members(&us_group, &all_nodes);
+        let names: Vec<&str> = members.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["US-Manual", "美国-西海岸", "us-east"]);
+
+        let bad_re_group = get_node_group("坏正则组").expect("坏正则组存在");
+        assert_eq!(bad_re_group.mode, GroupMode::Fallback);
+        assert_eq!(bad_re_group.tolerance_ms, 50, "0 容差应回落默认 50ms");
+        assert!(bad_re_group.filter.is_none(), "非法正则应安全忽略");
+        let members2 = resolve_group_members(&bad_re_group, &all_nodes);
+        assert_eq!(members2.len(), 1);
+        assert_eq!(members2[0].name, "JP-Tokyo");
     }
 }

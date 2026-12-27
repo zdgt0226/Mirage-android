@@ -507,30 +507,29 @@ where
 }
 
 /// 建立经 Mirage 隧道的出站流 (domain 或裸 IP)。
+/// 建立经 Mirage 隧道的出站流 (domain 或裸 IP)，支持策略指定出口节点/地区优选组。
+/// 返回 `(隧道, 实际使用的 WarmPool, 策略出口标签)`，供上层绑定 active_fd_guard 与监控展示。
 async fn connect_tunnel(
     stack: &TunStack,
     dst: (std::net::IpAddr, u16),
     direct_domain: Option<String>,
-) -> anyhow::Result<Tunnel> {
-    use crate::proxy::outbound::OutboundNode;
-
+    target_node: Option<&str>,
+) -> anyhow::Result<(
+    Tunnel,
+    std::sync::Arc<crate::proxy::pool::WarmPool>,
+    Option<String>,
+)> {
     let target = if let Some(domain) = direct_domain {
         Address::Domain(domain, dst.1)
     } else {
         Address::Socket(std::net::SocketAddr::new(dst.0, dst.1))
     };
 
-    // 取默认出站的 Mirage pool (与上游 handler.rs 的隧道建立路径一致: 目标头由我们发,
-    // 以便拿到 Tunnel 的 reader/writer + 支持 close_notify)。
-    let node = stack
+    // 按策略目标取 Mirage pool (未指定/回落则走默认主池; 指定单节点或 group:<名> 走懒加载轻量副池)。
+    let (pool, exit_label) = stack
         .engine()
-        .outbounds
-        .get(stack.engine().default_tag())
-        .ok_or_else(|| anyhow::anyhow!("默认出站不存在"))?;
-    let leaf = node.resolve_leaf();
-    let OutboundNode::Mirage { pool, .. } = &*leaf else {
-        anyhow::bail!("默认出站不是 Mirage");
-    };
+        .resolve_outbound_pool(target_node)
+        .ok_or_else(|| anyhow::anyhow!("默认出站不存在或不是 Mirage"))?;
 
     let hp = target.host_port();
     let tb = hp.as_bytes();
@@ -552,7 +551,7 @@ async fn connect_tunnel(
             }
         };
         match tunnel.writer.send_data(&hdr).await {
-            Ok(()) => return Ok(tunnel),
+            Ok(()) => return Ok((tunnel, pool, exit_label)),
             Err(e) => {
                 warn!("[TUN-TCP] 隧道发送目标头失败 (attempt={attempt}): {e}, 自动重试新鲜隧道");
                 last_err = Some(e);
@@ -612,7 +611,7 @@ pub async fn relay_tcp(stack: Arc<TunStack>, handle: SocketHandle) {
         }
     }
 
-    let (action, source, matched_rule) = crate::direct::route_decision_sourced(
+    let (action, source, matched_rule, target_node) = crate::direct::route_decision_full(
         direct_domain.as_deref(),
         Some(dst.0),
         Some(dst.1),
@@ -673,12 +672,14 @@ pub async fn relay_tcp(stack: Arc<TunStack>, handle: SocketHandle) {
         direct_domain,
         initial_payload,
         matched_rule,
+        target_node,
         src,
     )
     .await;
 }
 
 /// 代理路径: smoltcp socket ⇄ Mirage 加密隧道
+#[allow(clippy::too_many_arguments)]
 async fn relay_proxy(
     stack: Arc<TunStack>,
     mut stream: TunTcpStream,
@@ -686,16 +687,18 @@ async fn relay_proxy(
     direct_domain: Option<String>,
     initial_payload: Vec<u8>,
     matched_rule: String,
+    target_node: Option<String>,
     src: Option<(std::net::IpAddr, u16)>,
 ) {
     let connect_start = std::time::Instant::now();
-    let tunnel = match connect_tunnel(&stack, dst, direct_domain.clone()).await {
-        Ok(t) => t,
-        Err(e) => {
-            debug!("[TUN-TCP] 隧道建立失败 ({}:{}): {e}", dst.0, dst.1);
-            return;
-        }
-    };
+    let (tunnel, mut active_pool, exit_label) =
+        match connect_tunnel(&stack, dst, direct_domain.clone(), target_node.as_deref()).await {
+            Ok(res) => res,
+            Err(e) => {
+                debug!("[TUN-TCP] 隧道建立失败 ({}:{}): {e}", dst.0, dst.1);
+                return;
+            }
+        };
     let connect_ms = connect_start.elapsed().as_millis() as u32;
 
     let target_name = if let Some(dom) = &direct_domain {
@@ -708,12 +711,16 @@ async fn relay_proxy(
     } else {
         dst.0.to_string()
     };
+    let action_display = match &exit_label {
+        Some(lbl) => format!("PROXY ({lbl})"),
+        None => "PROXY".to_string(),
+    };
     let (cid, conn_up, conn_down, conn_abort) = crate::monitor::record_conn_start_with_app(
         "TCP",
         &target_name,
         &resolved_ip_display,
         &matched_rule,
-        "PROXY",
+        &action_display,
         None,
     );
     // 后台溯源解析出的 IM/推送应用身份: 用于把双向空闲超时抬升到至少 900s,
@@ -758,14 +765,15 @@ async fn relay_proxy(
     if !initial_data.is_empty() {
         if tun_writer.send_data(&initial_data).await.is_err() {
             warn!("[TUN-TCP] 首次推入 initial_data 失败，首选隧道已断开，尝试使用新隧道重试...");
-            match connect_tunnel(&stack, dst, direct_domain.clone()).await {
-                Ok(mut retry_tunnel) => {
+            match connect_tunnel(&stack, dst, direct_domain.clone(), target_node.as_deref()).await {
+                Ok((mut retry_tunnel, retry_pool, _)) => {
                     if let Err(e) = retry_tunnel.writer.send_data(&initial_data).await {
                         warn!("[TUN-TCP] 重试隧道发送 initial_data 再次失败: {e}");
                         crate::monitor::record_conn_close(cid, 0, 0, "Initial Write Failed");
                         return;
                     }
                     active_fd = retry_tunnel.get_raw_fd();
+                    active_pool = retry_pool;
                     tun_reader = retry_tunnel.reader;
                     tun_writer = retry_tunnel.writer;
                 }
@@ -786,21 +794,7 @@ async fn relay_proxy(
     // (FIN) 告知对端截断; 无裸 fd (嵌套隧道) 无法 fd 级 shutdown, 仍走 close_notify。
     let has_physical_fd = active_fd.is_some();
 
-    let pool_opt = stack
-        .engine()
-        .outbounds
-        .get(stack.engine().default_tag())
-        .and_then(|node| {
-            if let crate::proxy::outbound::OutboundNode::Mirage { pool, .. } = &*node.resolve_leaf()
-            {
-                Some(pool.clone())
-            } else {
-                None
-            }
-        });
-    let _active_guard = active_fd
-        .zip(pool_opt.as_ref())
-        .map(|(fd, p)| p.active_fd_guard(fd));
+    let _active_guard = active_fd.map(|fd| active_pool.active_fd_guard(fd));
 
     let local_abort = stream.abort_handle();
     // into_split: 读/写半程共享 Arc<TunTcpInner>, 无额外锁且不互斥
@@ -1356,6 +1350,7 @@ async fn relay_direct(
                         direct_domain,
                         initial_payload,
                         matched_rule,
+                        None,
                         src,
                     )
                     .await;
@@ -1454,6 +1449,7 @@ async fn relay_direct(
             direct_domain,
             initial_payload,
             matched_rule,
+            None,
             src,
         )
         .await;
@@ -1561,6 +1557,7 @@ async fn relay_direct(
                 direct_domain,
                 initial_payload,
                 matched_rule,
+                None,
                 src,
             )
             .await;
@@ -1583,6 +1580,7 @@ async fn relay_direct(
                 direct_domain,
                 initial_payload,
                 matched_rule,
+                None,
                 src,
             )
             .await;

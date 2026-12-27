@@ -51,6 +51,16 @@ fn derive_master(password: &str, client_random: &[u8; 32], server_random: &[u8; 
     okm
 }
 
+/// 零依赖安全清零敏感密钥/临时缓冲, 防编译器死存储消除。
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` points to an initialized mutable `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// 从 master + 方向 info + cipher 派生 AEAD 密钥。cipher 折进 HKDF info 做**域分隔**:
 /// 不同 cipher 得不同 key, 使 re-key 时 (key,algo) 整体变化, nonce 归零安全。
 /// ChaCha20 的后缀为空 → info 与旧版一致 → bootstrap 密钥**字节兼容**老协议。
@@ -62,6 +72,7 @@ fn expand_key(master: &[u8; 32], info: &[u8], cipher: Cipher) -> LessSafeKey {
     let mut okm = [0u8; 32];
     hk.expand(&full_info, &mut okm).unwrap();
     let unbound = UnboundKey::new(cipher.ring_algorithm(), &okm).unwrap();
+    zeroize_bytes(&mut okm);
     LessSafeKey::new(unbound)
 }
 
@@ -329,6 +340,13 @@ pub fn target_unreachable_reason(e: &anyhow::Error) -> Option<u8> {
     e.downcast_ref::<PeerTargetUnreachable>().map(|u| u.reason)
 }
 
+impl<W: AsyncWrite + Unpin> Drop for CryptoWriter<W> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.master);
+        zeroize_bytes(&mut self.buffer);
+    }
+}
+
 pub struct CryptoReader<R> {
     reader: R,
     cipher: LessSafeKey,
@@ -561,6 +579,13 @@ pub fn create_crypto_pair<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 /// - salt 同样为 client_random || server_random (64 字节)。
 /// - IKM = password || ecdh —— ecdh 是一次性的, 私钥用完即弃, 故口令泄露也解不了已录流量。
 /// - info label 为独立的 "mirage-session-v2-pfs", 与非 PFS 严格域分隔。
+impl<R> Drop for CryptoReader<R> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.master);
+        zeroize_bytes(&mut self.scratch);
+    }
+}
+
 fn derive_master_pfs(
     password: &str,
     client_random: &[u8; 32],
@@ -576,6 +601,7 @@ fn derive_master_pfs(
     let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
     let mut okm = [0u8; 32];
     hk.expand(SESSION_INFO_V2_PFS, &mut okm).unwrap();
+    zeroize_bytes(&mut ikm);
     okm
 }
 
@@ -1186,5 +1212,12 @@ mod control_record_tests {
         let e = r.recv_data_borrowed().await.unwrap_err();
         assert!(!is_close_notify(&e));
         assert!(target_unreachable_reason(&e).is_none());
+    }
+
+    #[test]
+    fn zeroize_bytes_clears_nonzero_buffer() {
+        let mut buf = [0xA5u8; 32];
+        zeroize_bytes(&mut buf);
+        assert_eq!(buf, [0u8; 32]);
     }
 }

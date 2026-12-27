@@ -12,7 +12,7 @@ use anyhow::{anyhow, Result};
 /// 导致 `VecDeque::with_capacity` panic 或 OOM abort。WarmPool::new 入口另有同值 clamp 兑底。
 pub const MAX_URI_POOL_SIZE: usize = 64;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NodeUri {
     pub password: String,
     pub host: String,
@@ -21,6 +21,20 @@ pub struct NodeUri {
     pub pool_size: Option<usize>,
     pub udp_mux: Option<bool>,
     pub pfs: Option<bool>,
+}
+
+impl std::fmt::Debug for NodeUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeUri")
+            .field("password", &"[REDACTED]")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("sni", &self.sni)
+            .field("pool_size", &self.pool_size)
+            .field("udp_mux", &self.udp_mux)
+            .field("pfs", &self.pfs)
+            .finish()
+    }
 }
 
 /// 百分号解码。`+` **不**当空格 —— 这是 URI 的 query 部分而非
@@ -269,5 +283,19 @@ mod tests {
         // 缺省 → None (不改变默认行为)
         let n = NodeUri::parse("mirage://p@203.0.113.1:443?sni=example.com").unwrap();
         assert_eq!(n.pfs, None, "缺省 pfs 应为 None");
+    }
+
+    #[test]
+    fn debug_redacts_password() {
+        let n = NodeUri::parse("mirage://super_secret_pw@203.0.113.1:443?sni=example.com").unwrap();
+        let dbg = format!("{n:?}");
+        assert!(
+            !dbg.contains("super_secret_pw"),
+            "Debug 输出不得包含明文密码: {dbg}"
+        );
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "Debug 输出应包含脱敏占位: {dbg}"
+        );
     }
 }

@@ -1,6 +1,5 @@
 package com.mirage.android.ui
 
-import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.os.Bundle
@@ -254,7 +253,7 @@ class GeoAssetActivity : AppCompatActivity() {
         val current = GeoManager.getAutoUpdateInterval(this)
         var selectedIdx = intervals.indexOf(current).coerceAtLeast(0)
 
-        AlertDialog.Builder(this)
+        androidx.appcompat.app.AlertDialog.Builder(this, R.style.ThemeOverlay_Mirage_AlertDialog)
             .setTitle(R.string.geo_auto_policy_title)
             .setSingleChoiceItems(names, selectedIdx) { _, which ->
                 selectedIdx = which
@@ -360,30 +359,47 @@ class GeoAssetActivity : AppCompatActivity() {
 
     private fun startGeoUpdate() {
         binding.btnUpdateNow.isEnabled = false
-        binding.progressUpdate.visibility = View.VISIBLE
-        binding.tvProgressMsg.visibility = View.VISIBLE
-        binding.progressUpdate.progress = 0
+        binding.layoutProgressArea.visibility = View.VISIBLE
+        setProgressIndeterminate(false)
+        binding.progressUpdate.setProgressCompat(0, false)
+        binding.tvProgressPercent.text = "0%"
 
         lifecycleScope.launch {
             // 手动路径: 用户在前台主动发起且会看到结果, 允许安装未校验产物,
             // 但下方必须用阻塞式对话框告知, 不能只靠一闪而过的 Toast。
-            val result = GeoManager.updateGeoFiles(this@GeoAssetActivity, allowUnverified = true) { msg, progress ->
+            val result = GeoManager.updateGeoFiles(
+                this@GeoAssetActivity,
+                allowUnverified = true,
+                userInitiated = true,
+            ) { msg, progress ->
                 lifecycleScope.launch(Dispatchers.Main) {
                     binding.tvProgressMsg.text = msg
-                    binding.progressUpdate.progress = progress
+                    if (progress < 0) {
+                        // 兜底保护: 总进度未知时安全切换到 indeterminate
+                        setProgressIndeterminate(true)
+                        binding.tvProgressPercent.text = "..."
+                    } else {
+                        setProgressIndeterminate(false)
+                        val pct = progress.coerceIn(0, 100)
+                        binding.progressUpdate.setProgressCompat(pct, true)
+                        binding.tvProgressPercent.text = "$pct%"
+                    }
                 }
             }
 
+            setProgressIndeterminate(false)
             binding.btnUpdateNow.isEnabled = true
-            binding.progressUpdate.visibility = View.GONE
-            binding.tvProgressMsg.visibility = View.GONE
+            binding.layoutProgressArea.visibility = View.GONE
 
             if (result.success) {
                 if (result.verified) {
                     Toast.makeText(this@GeoAssetActivity, result.message, Toast.LENGTH_LONG).show()
                 } else {
                     // 未校验是安全相关状态, 必须用户显式确认过一次, Toast 会被错过
-                    androidx.appcompat.app.AlertDialog.Builder(this@GeoAssetActivity)
+                    androidx.appcompat.app.AlertDialog.Builder(
+                        this@GeoAssetActivity,
+                        R.style.ThemeOverlay_Mirage_AlertDialog
+                    )
                         .setTitle(R.string.geo_unverified_title)
                         .setMessage(getString(R.string.geo_unverified_message, result.message))
                         .setPositiveButton(R.string.geo_understood, null)
@@ -399,13 +415,27 @@ class GeoAssetActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 防御性切换进度条 indeterminate 状态：先置 INVISIBLE、切换后再恢复可见性，
+     * 避免指标处于可见状态时直接改 isIndeterminate 触发 IllegalStateException。
+     * 目标状态与当前一致时直接返回，常规确定性进度路径不会触发可见性切换。
+     */
+    private fun setProgressIndeterminate(indeterminate: Boolean) {
+        val indicator = binding.progressUpdate
+        if (indicator.isIndeterminate == indeterminate) return
+        val wasVisible = indicator.visibility == View.VISIBLE
+        if (wasVisible) indicator.visibility = View.INVISIBLE
+        indicator.isIndeterminate = indeterminate
+        if (wasVisible) indicator.visibility = View.VISIBLE
+    }
+
     private fun showSourceSelectionDialog() {
         val sources = GeoManager.getSources(this)
         val active = GeoManager.getActiveSource(this)
         val names = sources.map { it.name }.toTypedArray()
         var selectedIdx = sources.indexOfFirst { it.id == active.id }.coerceAtLeast(0)
 
-        AlertDialog.Builder(this)
+        androidx.appcompat.app.AlertDialog.Builder(this, R.style.ThemeOverlay_Mirage_AlertDialog)
             .setTitle(R.string.geo_source_title)
             .setSingleChoiceItems(names, selectedIdx) { _, which ->
                 selectedIdx = which
@@ -436,7 +466,7 @@ class GeoAssetActivity : AppCompatActivity() {
             addView(etIpUrl)
         }
 
-        AlertDialog.Builder(this)
+        androidx.appcompat.app.AlertDialog.Builder(this, R.style.ThemeOverlay_Mirage_AlertDialog)
             .setTitle(R.string.geo_source_add_title)
             .setView(layout)
             .setPositiveButton(R.string.geo_source_save_use) { _, _ ->
@@ -463,7 +493,7 @@ class GeoAssetActivity : AppCompatActivity() {
         val actionValues = arrayOf("proxy", "direct", "block")
         var selectedAction = 0
 
-        AlertDialog.Builder(this)
+        androidx.appcompat.app.AlertDialog.Builder(this, R.style.ThemeOverlay_Mirage_AlertDialog)
             .setTitle(getString(R.string.geo_tag_add_title, entry.tag))
             .setSingleChoiceItems(actions, selectedAction) { _, which ->
                 selectedAction = which

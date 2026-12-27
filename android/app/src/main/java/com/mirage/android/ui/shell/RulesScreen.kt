@@ -82,6 +82,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.mirage.android.R
 import com.mirage.android.core.GeoManager
+import com.mirage.android.data.model.Node
+import com.mirage.android.data.model.NodeGroup
 import com.mirage.android.data.model.Rule
 import com.mirage.android.data.model.RuleCondition
 import com.mirage.android.ui.theme.mirage
@@ -108,6 +110,8 @@ fun RulesScreen(
     val scope = rememberCoroutineScope()
 
     val rules by viewModel.rules.collectAsStateWithLifecycle()
+    val nodes by viewModel.nodes.collectAsStateWithLifecycle()
+    val nodeGroups by viewModel.nodeGroups.collectAsStateWithLifecycle()
     val defaultAction by viewModel.defaultAction.collectAsStateWithLifecycle()
     val hasUnappliedChanges by viewModel.hasUnappliedChanges.collectAsStateWithLifecycle()
 
@@ -291,6 +295,8 @@ fun RulesScreen(
                     RuleRow(
                         index = index,
                         rule = rule,
+                        nodes = nodes,
+                        nodeGroups = nodeGroups,
                         isDragging = draggingIndex == index,
                         dragOffsetY = if (draggingIndex == index) dragOffsetY else 0f,
                         onToggleEnabled = {
@@ -448,6 +454,8 @@ fun RulesScreen(
         EditRuleDialog(
             existing = currentEditingRule,
             editIndex = resolvedEditIdx,
+            nodes = nodes,
+            nodeGroups = nodeGroups,
             onDismiss = { showEditDialog = false },
             onSave = { ruleToSave ->
                 val targetIdx = if (editingRuleId == null && editIndex == null) {
@@ -518,6 +526,8 @@ fun RulesScreen(
 private fun RuleRow(
     index: Int,
     rule: Rule,
+    nodes: List<Node>,
+    nodeGroups: List<NodeGroup>,
     isDragging: Boolean,
     dragOffsetY: Float,
     onToggleEnabled: () -> Unit,
@@ -670,6 +680,40 @@ private fun RuleRow(
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                     )
+                }
+
+                // 策略指定出口节点/地区优选组徽章
+                if (rule.hasCustomTarget) {
+                    val targetName = rule.targetDisplayName
+                    val targetExists = if (rule.isGroupTarget) {
+                        nodeGroups.any { it.name.equals(targetName, ignoreCase = true) }
+                    } else {
+                        nodes.any {
+                            it.displayName.equals(targetName, ignoreCase = true) ||
+                                it.name.trim().equals(targetName, ignoreCase = true)
+                        }
+                    }
+                    val badgeText = buildString {
+                        if (rule.isGroupTarget) append("⚡ ")
+                        append(targetName)
+                        if (!targetExists) append(stringResource(R.string.rule_target_stale_suffix))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (targetExists) colors.accentTint else colors.error.copy(alpha = 0.12f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (targetExists) colors.blue else colors.error,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
 
                 // 规则类型与匹配内容摘要
@@ -1178,6 +1222,8 @@ private fun normalizeConditionType(raw: String): String = when (raw.lowercase())
 private fun EditRuleDialog(
     existing: Rule?,
     editIndex: Int?,
+    nodes: List<Node>,
+    nodeGroups: List<NodeGroup>,
     onDismiss: () -> Unit,
     onSave: (Rule) -> Unit,
 ) {
@@ -1187,6 +1233,8 @@ private fun EditRuleDialog(
 
     var name by rememberSaveable(existing?.id) { mutableStateOf(existing?.name.orEmpty()) }
     var action by rememberSaveable(existing?.id) { mutableStateOf(existing?.action ?: "proxy") }
+    var targetNode by rememberSaveable(existing?.id) { mutableStateOf(existing?.effectiveTargetNode.orEmpty()) }
+    var targetDropdownExpanded by remember { mutableStateOf(false) }
     var logic by rememberSaveable(existing?.id) {
         mutableStateOf(
             if (existing?.logic?.equals("AND", ignoreCase = true) == true) "AND" else "OR",
@@ -1330,6 +1378,133 @@ private fun EditRuleDialog(
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                                 maxLines = 1,
                             )
+                        }
+                    }
+                }
+
+                // 2.5 出口目标选择（仅代理动作时展示：默认节点 / 地区策略组 / 指定单节点）
+                if (action == "proxy" && (nodes.isNotEmpty() || nodeGroups.isNotEmpty())) {
+                    Text(
+                        text = stringResource(R.string.rule_target_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    val targetDisplayText = when {
+                        targetNode.isBlank() -> stringResource(R.string.rule_target_default)
+                        targetNode.startsWith(NodeGroup.TARGET_PREFIX, ignoreCase = true) ->
+                            "⚡ ${targetNode.substring(NodeGroup.TARGET_PREFIX.length).trim()}"
+                        else -> targetNode
+                    }
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.pillBg)
+                                .border(1.dp, colors.pillStroke, RoundedCornerShape(8.dp))
+                                .clickable { targetDropdownExpanded = true }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = targetDisplayText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (targetNode.isBlank()) colors.ink else colors.blue,
+                                fontWeight = if (targetNode.isBlank()) FontWeight.Normal else FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(text = "▼", fontSize = 10.sp, color = colors.inkSecondary)
+                        }
+                        DropdownMenu(
+                            expanded = targetDropdownExpanded,
+                            onDismissRequest = { targetDropdownExpanded = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.rule_target_default),
+                                        color = if (targetNode.isBlank()) colors.blue else colors.ink,
+                                        fontWeight = if (targetNode.isBlank()) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                },
+                                onClick = {
+                                    targetNode = ""
+                                    targetDropdownExpanded = false
+                                },
+                            )
+                            if (nodeGroups.isNotEmpty()) {
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    enabled = false,
+                                    text = {
+                                        Text(
+                                            text = stringResource(R.string.rule_target_section_groups),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.inkSecondary,
+                                        )
+                                    },
+                                    onClick = {},
+                                )
+                                nodeGroups.forEach { g ->
+                                    val key = g.targetKey
+                                    val memberCount = g.resolveMembers(nodes).size
+                                    val modeText = stringResource(
+                                        if (g.isUrltest) R.string.nodes_group_badge_urltest
+                                        else R.string.nodes_group_badge_fallback,
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = stringResource(
+                                                    R.string.rule_target_group_item_fmt,
+                                                    g.name,
+                                                    modeText,
+                                                    memberCount,
+                                                ),
+                                                color = if (targetNode.equals(key, ignoreCase = true)) colors.blue else colors.ink,
+                                                fontWeight = if (targetNode.equals(key, ignoreCase = true)) FontWeight.Bold else FontWeight.Normal,
+                                            )
+                                        },
+                                        onClick = {
+                                            targetNode = key
+                                            targetDropdownExpanded = false
+                                        },
+                                    )
+                                }
+                            }
+                            if (nodes.isNotEmpty()) {
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    enabled = false,
+                                    text = {
+                                        Text(
+                                            text = stringResource(R.string.rule_target_section_nodes),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.inkSecondary,
+                                        )
+                                    },
+                                    onClick = {},
+                                )
+                                nodes.forEach { n ->
+                                    val label = n.displayName
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = label,
+                                                color = if (targetNode.equals(label, ignoreCase = true)) colors.blue else colors.ink,
+                                                fontWeight = if (targetNode.equals(label, ignoreCase = true)) FontWeight.Bold else FontWeight.Normal,
+                                            )
+                                        },
+                                        onClick = {
+                                            targetNode = label
+                                            targetDropdownExpanded = false
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1535,6 +1710,7 @@ private fun EditRuleDialog(
                         kind = first.type,
                         type = mappedType,
                         action = action,
+                        targetNode = if (action == "proxy") targetNode.trim() else "",
                         conditions = validConds,
                     )
                     onSave(updated)

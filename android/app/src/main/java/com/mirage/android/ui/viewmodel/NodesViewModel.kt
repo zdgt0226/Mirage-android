@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mirage.android.data.model.Node
+import com.mirage.android.data.model.NodeGroup
 import com.mirage.android.data.repository.NodeRepository
 import com.mirage.android.data.repository.VpnRepository
 import kotlinx.coroutines.flow.StateFlow
@@ -15,6 +16,7 @@ class NodesViewModel(application: Application) : AndroidViewModel(application) {
     private val vpnRepo = VpnRepository.getInstance(application)
 
     val nodes: StateFlow<List<Node>> = nodeRepo.nodes
+    val nodeGroups: StateFlow<List<NodeGroup>> = nodeRepo.nodeGroups
     val selectedIndex: StateFlow<Int> = nodeRepo.selectedIndex
     val isTestingAll: StateFlow<Boolean> = nodeRepo.isTestingAll
     val testMethod: StateFlow<String> = nodeRepo.testMethod
@@ -58,6 +60,10 @@ class NodesViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteNode(index: Int) {
         nodeRepo.removeNode(index)
     }
+
+    fun saveNodeGroup(group: NodeGroup): Boolean = nodeRepo.saveNodeGroup(group)
+
+    fun deleteNodeGroup(id: String): Boolean = nodeRepo.removeNodeGroup(id)
 
     fun testNode(index: Int) {
         viewModelScope.launch {

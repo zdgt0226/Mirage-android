@@ -48,4 +48,4 @@ pub mod tun;
 pub const PROTOCOL_SYNC: &str = include_str!("vendor/SYNC.md");
 
 /// 对齐的上游 Mirage-rs 协议兼容版本 (供 JNI version() 与诊断展示)。
-pub const UPSTREAM_PROTOCOL_VERSION: &str = "v0.17.12";
+pub const UPSTREAM_PROTOCOL_VERSION: &str = "v0.17.13";

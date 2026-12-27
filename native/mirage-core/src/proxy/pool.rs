@@ -635,12 +635,68 @@ struct ClientHandshake {
     ecdh: Option<[u8; 32]>,
 }
 
+/// 构造每服务器时间同步表键 (`host:port`, IPv6 自动加方括号)。
+fn cfg_server_key(cfg: &PoolConfig) -> String {
+    crate::net_util::join_host_port(&cfg.server_host, cfg.server_port)
+}
+
+/// 控制帧接收错误 (TIME_SYNC / CIPHER_ACK): 区分超时、reader 错误与协议格式错误,
+/// 让调用方保留各自的诊断与 `AuthFailure` 分类语义。
+#[derive(Debug)]
+pub(crate) enum RecvControlError {
+    /// 共享超时到期。
+    Timeout,
+    /// `recv_data` 报错 (解密失败 / 对端断开等)。
+    Reader(anyhow::Error),
+    /// 记录流长度与期望不符 (超长帧 = 协议违反)。
+    Format(String),
+}
+
+/// 在共享 deadline 内收满 `expected_len` 字节的控制帧: `tls_padding` 开启时一帧可能被拆成
+/// 多条 TLS 记录 (甚至前导 target=1 的空内容记录), 须跳过空记录、逐条累积到满为止。
+/// 累积后仍不等于 expected_len (超长帧) → 协议格式错误 (fail-closed, 不解析)。
+async fn recv_exact_control_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut CryptoReader<R>,
+    expected_len: usize,
+    total_timeout: Duration,
+) -> Result<Vec<u8>, RecvControlError> {
+    let deadline = Instant::now() + total_timeout;
+    let mut buf = Vec::new();
+    while buf.len() < expected_len {
+        match tokio::time::timeout_at(deadline, reader.recv_data()).await {
+            Ok(Ok(v)) if v.is_empty() => continue, // 空内容记录 (padding 整形), 跳过
+            Ok(Ok(v)) => buf.extend_from_slice(&v),
+            Ok(Err(e)) => return Err(RecvControlError::Reader(e)),
+            Err(_) => return Err(RecvControlError::Timeout),
+        }
+    }
+    if buf.len() != expected_len {
+        return Err(RecvControlError::Format(format!(
+            "control frame length {} != expected {}",
+            buf.len(),
+            expected_len
+        )));
+    }
+    Ok(buf)
+}
+
 /// 处理接收到的 TIME_SYNC 帧数据, 返回是否启用 cipher agility (bool)。
-/// 允许调用方控制是否写入全局 `TIME_OFFSET`: 临时探针引擎 (`Engine::new_for_probe`)
+/// 允许调用方控制是否写入 `TIME_OFFSET`: 临时探针引擎 (`Engine::new_for_probe`)
 /// 传 `false`, 避免测速节点的时间帧覆盖当前活跃主连接池的时间偏移。
+#[cfg(test)]
 pub(crate) fn process_time_sync_frame_opt(
     data: &[u8],
     update_time_offset: bool,
+) -> anyhow::Result<bool> {
+    process_time_sync_frame_opt_for(data, update_time_offset, None)
+}
+
+/// 同 [`process_time_sync_frame_opt`], 但把 offset 写入**指定服务器**的每服务器分区
+/// (`server_key` = host:port; None = 全局 TIME_OFFSET, 保留给单测)。
+pub(crate) fn process_time_sync_frame_opt_for(
+    data: &[u8],
+    update_time_offset: bool,
+    server_key: Option<&str>,
 ) -> anyhow::Result<bool> {
     if data.len() == 10
         && data[0] == 0x01
@@ -650,7 +706,10 @@ pub(crate) fn process_time_sync_frame_opt(
         let server_agility = data[1] == crate::crypto::cipher::PROTO_VER_AGILITY;
         if update_time_offset {
             let server_time = u64::from_be_bytes(data[2..10].try_into().unwrap());
-            crate::time_sync::set_offset_from_server_time(server_time);
+            match server_key {
+                Some(key) => crate::time_sync::set_offset_from_server_time_for(key, server_time),
+                None => crate::time_sync::set_offset_from_server_time(server_time),
+            }
         }
         Ok(server_agility)
     } else {
@@ -1407,20 +1466,23 @@ impl WarmPool {
             None => Self::handshake_over_tcp(cfg, brutal_state).await?,
         };
 
-        // 5. v0.4+ 协议: 收 server 主动下发的 TIME_SYNC 帧, 写入全局 TIME_OFFSET.
+        // 5. v0.4+ 协议: 收 server 主动下发的 TIME_SYNC 帧, 写入对应节点的每服务器 TIME_OFFSET.
         //    帧格式: [0x01 type][0x01/0x02 ver][8B u64 BE server unix sec] = 10 字节
         //    v0.15 改为 fail-closed: v0.15 服务端恒发 TIME_SYNC, 超时 / 解密失败 / 非预期帧
-        //    均直接返回错误放弃该连接。杜绝迟到的 TIME_SYNC 帧污染上层数据、认证失败连接
-        //    (被转伪装站) 误入连接池等问题。
+        //    均直接返回错误放弃该连接。v0.17.13 起按流累积收满 10 字节 (兼容 tls_padding 拆包与前导空记录)。
         // proto_ver 0x02 = 服务端开了 cipher agility, 需在下方协商。
-        let server_agility = match tokio::time::timeout(
+        let server_key = cfg_server_key(cfg);
+        let server_agility = match recv_exact_control_frame(
+            &mut crypto_reader,
+            10,
             std::time::Duration::from_secs(3),
-            crypto_reader.recv_data(),
         )
         .await
         {
-            Ok(Ok(data)) => process_time_sync_frame_opt(&data, update_time_offset)?,
-            Ok(Err(e)) => {
+            Ok(data) => {
+                process_time_sync_frame_opt_for(&data, update_time_offset, Some(&server_key))?
+            }
+            Err(RecvControlError::Reader(e)) => {
                 // 解密失败 = 服务端很可能拒了本次认证、把连接转发到了伪装站, 我们却在用
                 // 密码派生的会话密钥去解伪装站的 TLS 流量 → 解不开。这是"认证没过"的信号。
                 // 池子每次补货都会撞到, 故只详细提示一次 (避免刷屏)。
@@ -1438,7 +1500,11 @@ impl WarmPool {
                 }
                 return Err(AuthFailure(format!("TIME_SYNC 接收/解密失败: {:?}", e)).into());
             }
-            Err(_) => {
+            Err(RecvControlError::Format(msg)) => {
+                tracing::warn!("TIME_SYNC: unexpected frame ({msg})");
+                return Err(AuthFailure(format!("TIME_SYNC 非预期帧 ({msg})")).into());
+            }
+            Err(RecvControlError::Timeout) => {
                 tracing::warn!("TIME_SYNC: 等待服务端时间帧超时 (3s), 放弃建连 (fail-closed)");
                 // 网络超时不是认证失败, 不得计入 auth_tracker 的认证失败计数
                 anyhow::bail!("TIME_SYNC 等待超时 (3s)");
@@ -1457,18 +1523,23 @@ impl WarmPool {
                 .send_data(&nego)
                 .await
                 .map_err(|e| anyhow::anyhow!("cipher agility: 发送 CIPHER_NEGO 失败: {e}"))?;
-            let ack = match tokio::time::timeout(
+            let ack = match recv_exact_control_frame(
+                &mut crypto_reader,
+                2,
                 std::time::Duration::from_secs(3),
-                crypto_reader.recv_data(),
             )
             .await
             {
-                Ok(Ok(ack)) => ack,
-                Ok(Err(e)) => {
+                Ok(ack) => ack,
+                Err(RecvControlError::Reader(e)) => {
                     tracing::warn!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
                     anyhow::bail!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
                 }
-                Err(_) => {
+                Err(RecvControlError::Format(msg)) => {
+                    tracing::warn!("cipher agility: CIPHER_ACK 格式异常 ({msg})");
+                    anyhow::bail!("cipher agility: CIPHER_ACK 格式异常 ({msg})");
+                }
+                Err(RecvControlError::Timeout) => {
                     tracing::warn!("cipher agility: 等待 CIPHER_ACK 超时 (3s)");
                     anyhow::bail!("cipher agility: 等待 CIPHER_ACK 超时 (3s)");
                 }
@@ -1650,7 +1721,12 @@ impl WarmPool {
             rand::fill(&mut r);
             (None, r)
         };
-        let token = crate::crypto::hello_auth::make_session_token(&cfg.password, &client_random);
+        let server_key = cfg_server_key(cfg);
+        let token = crate::crypto::hello_auth::make_session_token_for(
+            &cfg.password,
+            &client_random,
+            Some(&server_key),
+        );
         let hello_bytes = crate::crypto::tls_raw::build_client_hello_with_random(
             &cfg.camouflage_host,
             &token,
@@ -2388,5 +2464,99 @@ mod warm_pool_dispatch_tests {
             "shutdown 后的 pop_valid_tunnel 不得派发任何隧道"
         );
         assert!(pool.queue.lock().await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod control_frame_tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    fn padded_writer<W: tokio::io::AsyncWrite + Unpin>(
+        w: W,
+        master: &[u8; 32],
+        scheme: Vec<(usize, usize)>,
+    ) -> CryptoWriter<W> {
+        let _g = crate::crypto::cipher::PAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::crypto::cipher::set_padding_scheme(scheme);
+        let mut writer = CryptoWriter::new(w, master, true);
+        crate::crypto::cipher::set_padding_scheme(vec![]);
+        writer.set_padding(true);
+        writer
+    }
+
+    #[tokio::test]
+    async fn time_sync_split_across_records_reassembles() {
+        let master = [31u8; 32];
+        let (a, b) = duplex(64 * 1024);
+        let mut writer = padded_writer(a, &master, vec![(1, 1), (5, 5), (7, 7)]);
+        let mut reader = CryptoReader::new(b, &master, false);
+
+        let mut frame = [0u8; 10];
+        frame[0] = 0x01;
+        frame[1] = crate::crypto::cipher::PROTO_VER_LEGACY;
+        frame[2..10].copy_from_slice(&1_700_000_000u64.to_be_bytes());
+        writer.send_data(&frame).await.unwrap();
+
+        let got = recv_exact_control_frame(&mut reader, 10, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(got, frame);
+        let _g = crate::time_sync::tests::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::time_sync::tests::OffsetGuard;
+        crate::time_sync::tests::reset_offset();
+        assert!(process_time_sync_frame_opt(&got, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cipher_ack_split_across_records_reassembles() {
+        let master = [32u8; 32];
+        let (a, b) = duplex(64 * 1024);
+        let mut writer = padded_writer(a, &master, vec![(1, 1), (2, 2), (2, 2)]);
+        let mut reader = CryptoReader::new(b, &master, false);
+
+        let ack = crate::crypto::cipher::build_cipher_ack(
+            crate::crypto::cipher::Cipher::ChaCha20Poly1305,
+        );
+        writer.send_data(&ack).await.unwrap();
+
+        let got = recv_exact_control_frame(&mut reader, 2, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::crypto::cipher::parse_cipher_ack(&got),
+            Some(crate::crypto::cipher::Cipher::ChaCha20Poly1305)
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_and_timeout_fail_closed() {
+        let master = [33u8; 32];
+        let (a, b) = duplex(64 * 1024);
+        let mut writer = CryptoWriter::new(a, &master, true);
+        let mut reader = CryptoReader::new(b, &master, false);
+        writer.send_data(&[0u8; 12]).await.unwrap();
+        let err = recv_exact_control_frame(&mut reader, 10, Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RecvControlError::Format(_)),
+            "超长帧必须报 Format 错误, 实际: {err:?}"
+        );
+
+        let (a, b) = duplex(64 * 1024);
+        let _writer = CryptoWriter::new(a, &master, true);
+        let mut reader = CryptoReader::new(b, &master, false);
+        let err = recv_exact_control_frame(&mut reader, 10, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RecvControlError::Timeout),
+            "必须报 Timeout 错误, 实际: {err:?}"
+        );
     }
 }

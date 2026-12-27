@@ -9,11 +9,18 @@
 // 实现: src/proxy/mirage_server.rs (server 端发) + src/proxy/pool.rs
 // (client 端收 + 调本模块 set_offset_from_server_time).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{LazyLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // 全局时钟偏移 (秒): server_time = local_time + TIME_OFFSET
 static TIME_OFFSET: AtomicI64 = AtomicI64::new(0);
+
+/// 每服务器独立时钟偏移表上限: 多节点组/测速共存时各服务器独立维护偏移, 防 A 节点偏移污染 B 节点。
+const MAX_SERVER_OFFSETS: usize = 512;
+static SERVER_OFFSETS: LazyLock<RwLock<HashMap<String, i64>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// 获取本地当前 Unix 秒时间戳 (纯本地时钟, 不加 TIME_OFFSET 校正)。
 ///
@@ -32,13 +39,64 @@ pub fn local_now_sec() -> u64 {
 /// auth token、replay cache 等所有协议层时间运算都用这个, 不要直接
 /// SystemTime::now() 否则会绕过同步.
 pub fn now_sec() -> u64 {
-    // unwrap_or_default: 嵌入式/软路由 (OpenWRT 无 RTC) 开机未同步 NTP 时系统时钟
-    // 可能 < UNIX_EPOCH → duration_since 返回 Err. 绝不能在核心时间基准里 panic
-    // 崩掉整个进程. 回落到 0 (epoch), NTP 同步后自动恢复; 服务端 TIME_SYNC 也会
-    // 纠正客户端 offset.
+    now_sec_for(None)
+}
+
+/// 按服务器 key (`host:port`) 取校正后的 Unix 秒时间戳。
+/// - `Some(key)`: 仅查该服务器专属偏移 (未同步时回落 0 即纯本地时钟, 绝不被其他服务器污染)。
+/// - `None`: 兼容旧路径, 读取进程全局 `TIME_OFFSET`。
+pub fn now_sec_for(server_key: Option<&str>) -> u64 {
     let local = local_now_sec() as i64;
-    let offset = TIME_OFFSET.load(Ordering::Relaxed);
+    let offset = match server_key {
+        Some(key) => SERVER_OFFSETS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+            .unwrap_or(0),
+        None => TIME_OFFSET.load(Ordering::Relaxed),
+    };
     (local + offset).max(0) as u64
+}
+
+/// 按服务器 key 存储从服务端加密握手收到的 TIME_SYNC 偏移 (隔离各节点, 防多节点互污染)。
+pub fn set_offset_from_server_time_for(server_key: &str, server_time: u64) {
+    let local = local_now_sec() as i64;
+    let offset = (server_time as i64) - local;
+
+    if offset.abs() > 86400 {
+        tracing::warn!(
+            "TIME_SYNC[{server_key}]: server offset {}s > 1 day, ignoring (possible attack or system clock corrupt)",
+            offset
+        );
+        return;
+    }
+
+    let mut map = SERVER_OFFSETS.write().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_SERVER_OFFSETS && !map.contains_key(server_key) {
+        map.clear();
+    }
+    let old = map.insert(server_key.to_string(), offset);
+    let delta = offset - old.unwrap_or(0);
+    const SIGNIFICANT_DELTA: i64 = 3;
+    if delta.abs() >= SIGNIFICANT_DELTA {
+        tracing::info!(
+            "TIME_SYNC[{server_key}]: offset updated {:?}s -> {}s (Δ {}s) from server's encrypted handshake",
+            old,
+            offset,
+            delta
+        );
+    } else if delta != 0 {
+        tracing::debug!(
+            "TIME_SYNC[{server_key}]: minor drift {:?}s -> {}s (Δ {}s, < {}s threshold)",
+            old,
+            offset,
+            delta,
+            SIGNIFICANT_DELTA
+        );
+    } else {
+        tracing::trace!("TIME_SYNC[{server_key}]: offset maintained at {}s", offset);
+    }
 }
 
 /// 客户端从 server 收到 TIME_SYNC 帧后调用, 计算并存储 offset.
@@ -246,5 +304,22 @@ pub(crate) mod tests {
             "rejected offset must not clobber prior valid +5s, got {}",
             diff
         );
+    }
+
+    #[test]
+    fn per_server_offset_isolated_between_nodes() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let _restore = OffsetGuard;
+        reset_offset();
+        SERVER_OFFSETS.write().unwrap().clear();
+
+        let local = local_now();
+        set_offset_from_server_time_for("node-a.example.com:443", local + 100);
+        let diff_a = now_sec_for(Some("node-a.example.com:443")) as i64 - local_now() as i64;
+        assert!((99..=101).contains(&diff_a));
+        let diff_b = now_sec_for(Some("node-b.example.com:443")) as i64 - local_now() as i64;
+        assert!(diff_b.abs() <= 1, "node-b must not be poisoned by node-a");
+
+        SERVER_OFFSETS.write().unwrap().clear();
     }
 }

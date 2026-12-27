@@ -403,7 +403,14 @@ class MainActivity : AppCompatActivity() {
     private fun checkGeoInitialization() {
         lifecycleScope.launch(Dispatchers.IO) {
             val status = GeoManager.getGeoStatus(this@MainActivity)
-            if (!status.isReady) {
+            val interval = GeoManager.getAutoUpdateInterval(this@MainActivity)
+            val lastTs = GeoManager.getLastUpdateTimestamp(this@MainActivity)
+            if (GeoManager.shouldAutoUpdate(status.isReady, interval, lastTs, System.currentTimeMillis())) {
+                // 已有可用本地 Geo 文件时，稍候 3 秒待自动连接或快速启动建立活跃隧道，
+                // 优先走内部隧道代理快速更新，避免刚进 App 就抢占互斥锁在弱网下长耗时直连。
+                if (status.isReady) {
+                    kotlinx.coroutines.delay(3000L)
+                }
                 // 自动路径: allowUnverified 保持默认 false。未通过 SHA-256 校验的
                 // Geo 数据绝不在无人看着的情况下装进持有 TUN 的 :core 进程。
                 val result = GeoManager.updateGeoFiles(this@MainActivity) { _, _ -> }

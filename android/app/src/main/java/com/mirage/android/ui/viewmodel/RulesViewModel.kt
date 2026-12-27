@@ -4,7 +4,10 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mirage.android.core.CoreController
+import com.mirage.android.data.model.Node
+import com.mirage.android.data.model.NodeGroup
 import com.mirage.android.data.model.Rule
+import com.mirage.android.data.repository.NodeRepository
 import com.mirage.android.data.repository.RuleRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,9 +18,12 @@ import org.json.JSONArray
 
 class RulesViewModel(application: Application) : AndroidViewModel(application) {
     private val ruleRepo = RuleRepository.getInstance(application)
+    private val nodeRepo = NodeRepository.getInstance(application)
     private val vpnRepo = com.mirage.android.data.repository.VpnRepository.getInstance(application)
 
     val rules: StateFlow<List<Rule>> = ruleRepo.rules
+    val nodes: StateFlow<List<Node>> = nodeRepo.nodes
+    val nodeGroups: StateFlow<List<NodeGroup>> = nodeRepo.nodeGroups
     val defaultAction: StateFlow<String> = ruleRepo.defaultAction
     val builtinDomains: StateFlow<List<String>> = ruleRepo.builtinDomains
     val builtinIpCount: StateFlow<Long> = ruleRepo.builtinIpCount

@@ -228,6 +228,7 @@ object RuleStore {
                 val enabled = o.optBoolean("enabled", true)
                 val logic = o.optString("logic", "OR")
                 val action = o.optString("action", "direct")
+                val targetNode = o.optString("target_node", "").trim()
                 val hits = o.optLong("hits", 0L)
 
                 val conditions = mutableListOf<RuleCondition>()
@@ -256,6 +257,7 @@ object RuleStore {
                     kind = kind,
                     pattern = pattern,
                     action = action,
+                    targetNode = targetNode,
                     hits = hits,
                 )
             }
@@ -328,6 +330,9 @@ object RuleStore {
                 .put("type", r.type)
                 .put("kind", r.kind)
                 .put("pattern", r.pattern)
+            if (r.effectiveTargetNode.isNotEmpty()) {
+                obj.put("target_node", r.effectiveTargetNode)
+            }
 
             val condArr = JSONArray()
             for (c in r.effectiveConditions) {
@@ -347,7 +352,47 @@ object RuleStore {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_DEFAULT, action).apply()
     }
 
-    /** 生成传给 Rust setCustomRules 的 JSON */
+    /** 节点重命名时同步更新规则中指向旧节点名的 targetNode。 */
+    @Synchronized
+    fun renameNodeReferences(ctx: Context, oldName: String, newName: String): Boolean {
+        val oldTrim = oldName.trim()
+        val newTrim = newName.trim()
+        if (oldTrim.isEmpty() || newTrim.isEmpty() || oldTrim == newTrim) return false
+        val list = getRules(ctx)
+        var changed = false
+        val updated = list.map { r ->
+            if (!r.isGroupTarget && r.effectiveTargetNode.equals(oldTrim, ignoreCase = true)) {
+                changed = true
+                r.copy(targetNode = newTrim)
+            } else {
+                r
+            }
+        }
+        if (changed) saveRules(ctx, updated)
+        return changed
+    }
+
+    /** 分组重命名时同步更新规则中指向 `group:<旧组名>` 的 targetNode。 */
+    @Synchronized
+    fun renameGroupReferences(ctx: Context, oldGroupName: String, newGroupName: String): Boolean {
+        val oldTrim = oldGroupName.trim()
+        val newTrim = newGroupName.trim()
+        if (oldTrim.isEmpty() || newTrim.isEmpty() || oldTrim == newTrim) return false
+        val list = getRules(ctx)
+        var changed = false
+        val updated = list.map { r ->
+            if (r.isGroupTarget && r.targetDisplayName.equals(oldTrim, ignoreCase = true)) {
+                changed = true
+                r.copy(targetNode = "${com.mirage.android.data.model.NodeGroup.TARGET_PREFIX}$newTrim")
+            } else {
+                r
+            }
+        }
+        if (changed) saveRules(ctx, updated)
+        return changed
+    }
+
+    /** 生成传给 Rust setCustomRules 的 JSON (同时携带规则列表与地区自动优选组) */
     fun toJson(ctx: Context): String {
         val root = JSONObject()
         root.put("default_action", getDefaultAction(ctx))
@@ -360,6 +405,9 @@ object RuleStore {
                 .put("enabled", r.enabled)
                 .put("logic", r.logic)
                 .put("action", r.action.trim().lowercase())
+            if (r.effectiveTargetNode.isNotEmpty()) {
+                obj.put("target_node", r.effectiveTargetNode)
+            }
 
             val condArr = JSONArray()
             for (c in r.effectiveConditions) {
@@ -369,6 +417,7 @@ object RuleStore {
             arr.put(obj)
         }
         root.put("rules", arr)
+        root.put("node_groups", NodeGroupStore.toJsonArray(NodeGroupStore.getGroups(ctx)))
         return root.toString()
     }
 }

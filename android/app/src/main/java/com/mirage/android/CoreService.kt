@@ -1685,12 +1685,22 @@ class CoreService : VpnService() {
         override fun getConnectionsJson(): String = getConnectionsJsonInternal()
         override fun recentLogs(): Array<String> = recentLogsInternal()
         override fun testNode(uri: String, timeoutMs: Int): Long = testNodeInternal(uri, timeoutMs)
-        override fun loadGeoFiles(geositePath: String?, geoipPath: String?): String =
-            native("{\"status\":\"error\"}") {
+        override fun loadGeoFiles(geositePath: String?, geoipPath: String?): String {
+            // 未启动 VPN 前打开 Geo 资产页执行更新时，:core 进程尚未装载 .so；
+            // 在 :core 内按需装载原生库以支持准确解析与统计标签数（UI 进程永不装载）。
+            if (!NativeLoader.isLoaded()) {
+                NativeLoader.load(this@CoreService)
+            }
+            return native("{\"status\":\"error\"}") {
                 GeoManager.loadGeoFilesToNative(this@CoreService, geositePath, geoipPath)
             }
-        override fun getGeoTagsDetail(): String =
-            native("{}") { MirageNative.getGeoTagsDetail() }
+        }
+        override fun getGeoTagsDetail(): String {
+            if (!NativeLoader.isLoaded()) {
+                NativeLoader.load(this@CoreService)
+            }
+            return native("{}") { MirageNative.getGeoTagsDetail() }
+        }
         override fun getDiagnosticSnapshotJson(): String =
             native("{}") { MirageNative.getDiagnosticSnapshotJson() }
         override fun clearNativeLogs(): Boolean {

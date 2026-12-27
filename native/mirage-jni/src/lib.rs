@@ -485,8 +485,13 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_start(
             }
         };
 
-        // 启动统一命令总线流式推送服务 (@mirage_cmd.sock)
+        // 启动统一命令总线流式推送服务 (@mirage_cmd.sock) 与内部隧道代理 (@mirage_internal_proxy.sock)
         mirage_core::command_server::start_command_server(
+            stack.stop_notify.clone(),
+            Some(rt.handle()),
+        );
+        mirage_core::command_server::start_internal_proxy_server(
+            Arc::clone(&stack),
             stack.stop_notify.clone(),
             Some(rt.handle()),
         );
@@ -1233,6 +1238,19 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_resetRuleHits(
 }
 
 /// `boolean setRules(String json)` — 设置自定义分流规则 (App 启动/改规则时调用)。
+/// 通知当前活跃引擎清理已失效的副节点池与地区优选组状态。
+/// 锁序安全: 仅在 RUNTIME 锁内克隆 Arc<TunStack>, 释放锁后再调引擎方法。
+fn invalidate_active_engine_routing_cache() {
+    let stack = RUNTIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| Arc::clone(&s.stack));
+    if let Some(stack) = stack {
+        stack.engine().invalidate_routing_cache();
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_mirage_android_core_MirageNative_setRules(
     mut env: JNIEnv,
@@ -1245,6 +1263,7 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_setRules(
             Err(_) => return 0,
         };
         if mirage_core::direct::set_custom_rules(&json_str) {
+            invalidate_active_engine_routing_cache();
             1
         } else {
             0
@@ -1269,6 +1288,7 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_setNodeList(
         };
         match mirage_core::failover::set_node_list(&json_str) {
             Some(n) => {
+                invalidate_active_engine_routing_cache();
                 tracing::info!("[failover] 节点全表已下发: {n} 条");
                 1
             }

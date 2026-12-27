@@ -45,11 +45,12 @@ fn poly1305_tag(
     out
 }
 
-pub fn make_session_token(password: &str, bind: &[u8]) -> [u8; 32] {
+/// 生成会话 token, 时间戳取指定服务器独立校正时钟 (防多节点偏移互污染)。
+pub fn make_session_token_for(password: &str, bind: &[u8], server_key: Option<&str>) -> [u8; 32] {
     let mut random_prefix = [0u8; 8];
     rand::fill(&mut random_prefix);
 
-    let ts = crate::time_sync::now_sec();
+    let ts = crate::time_sync::now_sec_for(server_key);
     let ts_bytes = ts.to_be_bytes();
 
     let mask = ts_mask(password, &random_prefix);
@@ -65,6 +66,10 @@ pub fn make_session_token(password: &str, bind: &[u8]) -> [u8; 32] {
     token[8..16].copy_from_slice(&hidden_ts);
     token[16..32].copy_from_slice(&tag);
     token
+}
+
+pub fn make_session_token(password: &str, bind: &[u8]) -> [u8; 32] {
+    make_session_token_for(password, bind, None)
 }
 
 /// Token 时间戳容忍窗口默认值 (秒). 服务端可经 config `auth_ts_tolerance_secs` 覆盖.

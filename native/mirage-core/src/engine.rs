@@ -4,12 +4,17 @@
 //! 没有 config_watcher / 热重载 / 看板, 配置由 App 通过 JNI 一次性注入。
 
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use crate::config::{self, Config};
 use crate::dns::fake_ip::FakeIpMapper;
+use crate::failover::NodeEntry;
 use crate::proxy::outbound::{Address, OutStream, OutboundManager, OutboundNode};
+use crate::proxy::pool::{BrutalState, PoolConfig, WarmPool};
 
 /// fake-IP 网段。与上游透明网关默认一致 (RFC 1918 之外的保留段, Android 路由表会把它
 /// 指进 TUN)。**/16** 而非上游的 /15: 把 198.19.0.0/16 留给 TUN DNS 地址, 避免 DNS
@@ -63,12 +68,152 @@ pub(crate) fn resolve_effective_udp_mux(uri_override: Option<bool>, current_glob
     uri_override.unwrap_or(current_global)
 }
 
+/// 主节点规范化签名 `(server, server_port, password, sni, pfs)`:
+/// 策略指定出口与主节点为同一节点时直接复用主池, 避免重复建第二份池。
+/// 仅内存持有, 绝不写入日志。
+fn node_signature(server: &str, port: u16, password: &str, sni: &str, pfs: bool) -> String {
+    format!(
+        "{server}:{port}|{password}|{sni}|{}",
+        if pfs { "1" } else { "0" }
+    )
+}
+
+/// 剥离 "group:" 前缀 (前缀忽略大小写); 非分组目标或名称为空时返回 `None`。
+fn strip_group_prefix(target: &str) -> Option<&str> {
+    if target.len() >= 6 && target[..6].eq_ignore_ascii_case("group:") {
+        let name = target[6..].trim();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// 地区优选组后台探测 TTL: 距上次探测超过该时长时, 下次流量触发重新优选。
+pub const GROUP_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// 按需懒建的轻量副池条目 (按节点 `uri` 索引)。
+pub struct SecondaryPoolEntry {
+    pub pool: Arc<WarmPool>,
+    pub node_name: String,
+}
+
+/// 地区优选组运行时可变状态 (受内部 Mutex 保护，无外层写锁升级)。
+#[derive(Debug, Default)]
+pub struct GroupRuntimeData {
+    /// 当前胜出节点 uri。
+    pub winner_uri: Option<String>,
+    /// 当前胜出节点展示名。
+    pub winner_name: Option<String>,
+    /// 当前胜出节点最近一次测速 RTT (毫秒)。
+    pub winner_rtt_ms: Option<u64>,
+    /// 各成员最近测速 RTT (键 = 节点 uri; `None` = 探测失败/不可达)。
+    pub member_rtts: HashMap<String, Option<u64>>,
+    /// 上次后台探测时刻 (None = 从未探测)。
+    pub last_probed: Option<Instant>,
+}
+
+/// 地区优选组运行时状态 (Urltest 防抖 / Fallback 选路)。
+#[derive(Debug, Default)]
+pub struct GroupRuntimeState {
+    pub inner: std::sync::Mutex<GroupRuntimeData>,
+    /// 后台探测进行中标志 (CAS 抢位, 同组同时至多一个探测任务)。
+    pub probing: AtomicBool,
+}
+
+/// Urltest 胜者选择 (纯函数, 便于单测)。
+///
+/// - `candidates`: 候选成员顺序;
+/// - `rtts`: 各候选最新探测延迟 (键 = 节点 uri; `None` = 探测失败/不可达);
+/// - `current_uri` / `current_healthy`: 当前胜出者及其是否健康;
+/// - `tolerance_ms`: 防抖容差 (毫秒)。
+///
+/// 规则:
+/// 1. 找出所有探测成功 (`Some(rtt)`) 成员中的最低延迟者 `best`;
+/// 2. 当前胜出者仍在候选列表、本次探测成功且健康、且在容差内
+///    (`best.rtt + tolerance_ms >= current.rtt`) → 保持当前胜出者 (防抖动);
+/// 3. 否则切换到 `best`; 若全部探测失败则回落到首个候选
+///    (调用方可在候选列表层面预先过滤不健康成员)。
+pub(crate) fn select_urltest_winner<'a>(
+    candidates: &[&'a NodeEntry],
+    rtts: &HashMap<String, Option<u64>>,
+    current_uri: Option<&str>,
+    current_healthy: bool,
+    tolerance_ms: u64,
+) -> Option<&'a NodeEntry> {
+    let first = candidates.first().copied()?;
+
+    // 1. 探测成功成员中的最低延迟者
+    let mut best: Option<(&'a NodeEntry, u64)> = None;
+    for c in candidates {
+        if let Some(Some(rtt)) = rtts.get(c.uri.as_str()) {
+            if best.as_ref().is_none_or(|(_, b)| *rtt < *b) {
+                best = Some((*c, *rtt));
+            }
+        }
+    }
+
+    // 2. 防抖动: 当前胜出者仍在候选、本次探测成功、健康且在容差内 → 保持
+    if current_healthy {
+        if let Some(cur) = current_uri {
+            if let Some(c) = candidates.iter().find(|c| c.uri == cur) {
+                if let (Some(Some(cur_rtt)), Some((_, best_rtt))) = (rtts.get(cur), best) {
+                    if best_rtt.saturating_add(tolerance_ms) >= *cur_rtt {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 切换到 best; 全部探测失败回落首个候选
+    best.map(|(c, _)| c).or(Some(first))
+}
+
+/// 探测单个候选节点的实际 Mirage 握手 RTT (3 秒超时; `None` = 失败/不可达)。
+/// 复用 `new_for_probe` 探测路径: 不重置运行中会话的 monitor/DNS 缓存,
+/// 不覆写全局 udp_mux, 探测池为探针模式 (不写全局 TIME_OFFSET)。
+async fn probe_node_rtt(uri: &str) -> Option<u64> {
+    let node_uri = crate::node_uri::NodeUri::parse(uri).ok()?;
+    let node = NodeInfo::from_node_uri(&node_uri);
+    let engine = Engine::new_for_probe(&node).ok()?;
+    let rtt = async {
+        let outbound = engine.outbounds.get(engine.default_tag())?.clone();
+        let leaf = outbound.resolve_leaf();
+        let OutboundNode::Mirage { pool, .. } = &*leaf else {
+            return None;
+        };
+        let t0 = Instant::now();
+        match tokio::time::timeout(std::time::Duration::from_secs(3), pool.get()).await {
+            Ok(Ok(_)) => Some(t0.elapsed().as_millis() as u64),
+            _ => None,
+        }
+    }
+    .await;
+    engine.shutdown();
+    rtt
+}
+
 /// 移动端引擎。全部字段 Arc, 可跨线程共享。
 pub struct Engine {
     pub outbounds: Arc<OutboundManager>,
     pub fake_ip: Arc<FakeIpMapper>,
     /// 默认出站 tag (单节点 = 那个 Mirage 出站的 tag)。
     default_tag: String,
+    /// 主节点规范化签名 `(server, server_port, password, sni, pfs)`:
+    /// 策略指定出口与主节点相同时直接复用主池, 避免重复建第二份池。
+    primary_node_uri: Option<String>,
+    /// 主池容量 (派生副池上限: `clamp(2, 6)`)。
+    primary_pool_size: usize,
+    /// 按需懒建的轻量副池 (按节点 `uri` 索引)。
+    /// 移动端防耗电铁律: 绝不在启动时为全部节点预建池;
+    /// 仅当规则实际命中某非默认节点或地区组时才懒建, 未命中节点 0 Socket、0 内存、0 心跳。
+    secondary_pools: RwLock<HashMap<String, SecondaryPoolEntry>>,
+    /// 地区优选组运行时状态 (按分组名小写索引)。
+    group_states: RwLock<HashMap<String, Arc<GroupRuntimeState>>>,
+    /// 停机守卫: 后台分组探测协程检测到 `true` 立即退出,
+    /// 绝不向已停机引擎写回状态或残留任务。
+    shutdown_flag: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -94,6 +239,17 @@ impl Engine {
             outbounds: Arc::new(mgr),
             fake_ip: Arc::new(fake_ip),
             default_tag: node.tag.clone(),
+            primary_node_uri: Some(node_signature(
+                &node.server,
+                node.server_port,
+                &node.password,
+                &node.sni,
+                node.pfs,
+            )),
+            primary_pool_size: pool_size,
+            secondary_pools: RwLock::new(HashMap::new()),
+            group_states: RwLock::new(HashMap::new()),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -142,10 +298,27 @@ impl Engine {
         crate::tun::dns::clear_direct_cache();
         let mgr = OutboundManager::new(&cfg).context("构建出站失败")?;
         let fake_ip = FakeIpMapper::new(FAKE_IP_CIDR).context("初始化 fake-IP 失败")?;
+        // 多节点/组配置无法反推单一主节点签名; 主池容量从默认出站的实际池读取。
+        let primary_pool_size = mgr
+            .get(default_tag)
+            .and_then(|n| {
+                let leaf = n.resolve_leaf();
+                if let OutboundNode::Mirage { pool, .. } = &*leaf {
+                    Some(pool.get_pool_size())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(16);
         Ok(Arc::new(Self {
             outbounds: Arc::new(mgr),
             fake_ip: Arc::new(fake_ip),
             default_tag: default_tag.to_string(),
+            primary_node_uri: None,
+            primary_pool_size,
+            secondary_pools: RwLock::new(HashMap::new()),
+            group_states: RwLock::new(HashMap::new()),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -244,11 +417,413 @@ impl Engine {
     /// 迫使下一次请求使用最新绑定的网卡与网络路由。
     pub fn flush_pool(&self) {
         self.outbounds.purge_idle();
+        // 副池同步冲刷空闲预热连接 (防切网后向坏死 Socket 发包)
+        {
+            let pools = self
+                .secondary_pools
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for entry in pools.values() {
+                entry.pool.purge_idle();
+            }
+        }
+        // 切网后清空探测时刻: 下次流量触发重新优选
+        let states = self.group_states.read().unwrap_or_else(|e| e.into_inner());
+        for st in states.values() {
+            st.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_probed = None;
+        }
     }
 
     /// 安全终止引擎所有出站连接池与后台协程
     pub fn shutdown(&self) {
+        // 停机守卫: 后台分组探测任务检测后立即退出, 绝不向已停机引擎写回状态
+        self.shutdown_flag.store(true, Ordering::SeqCst);
         self.outbounds.shutdown();
+        // 关停并清空所有轻量副池 (WarmPool::shutdown 内部自动触发 udp_mux::unregister_pool)
+        let removed: Vec<SecondaryPoolEntry> = {
+            let mut pools = self
+                .secondary_pools
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            pools.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in removed {
+            entry.pool.shutdown();
+        }
+    }
+
+    /// 路由缓存失效 (setNodeList / setRules 更新后调用):
+    /// - 关停并清理已不在最新节点清单中的副池;
+    /// - 清空分组运行时状态, 使新节点/新分组立即生效。
+    pub fn invalidate_routing_cache(&self) {
+        let latest: std::collections::HashSet<String> = crate::failover::node_list()
+            .into_iter()
+            .map(|n| n.uri)
+            .collect();
+        let removed: Vec<SecondaryPoolEntry> = {
+            let mut pools = self
+                .secondary_pools
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let stale: Vec<String> = pools
+                .keys()
+                .filter(|uri| !latest.contains(*uri))
+                .cloned()
+                .collect();
+            stale.iter().filter_map(|uri| pools.remove(uri)).collect()
+        };
+        let removed_count = removed.len();
+        for entry in removed {
+            entry.pool.shutdown();
+        }
+        if removed_count > 0 {
+            tracing::info!(
+                "[Engine] 路由缓存失效: 已清理 {} 个不再存在的副池",
+                removed_count
+            );
+        }
+        let mut states = self.group_states.write().unwrap_or_else(|e| e.into_inner());
+        states.clear();
+    }
+
+    /// 主池 (默认出站的 Mirage WarmPool)。
+    fn primary_pool(&self) -> Option<Arc<WarmPool>> {
+        let node = self.outbounds.get(&self.default_tag)?;
+        let leaf = node.resolve_leaf();
+        if let OutboundNode::Mirage { pool, .. } = &*leaf {
+            Some(Arc::clone(pool))
+        } else {
+            None
+        }
+    }
+
+    /// 候选成员当前是否可用: 尚未建副池 (待建, 视为可用) 或副池健康。
+    fn member_available(&self, uri: &str) -> bool {
+        let pools = self
+            .secondary_pools
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match pools.get(uri) {
+            None => true,
+            Some(entry) => entry
+                .pool
+                .stats
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_healthy(),
+        }
+    }
+
+    /// 解析本次流量实际使用的出站池: 策略指定出口节点 / 地区优选组 → 按需懒建
+    /// 轻量副池; 未指定或平滑回落 → 主池。返回 `(pool, exit_label)`,
+    /// `exit_label` 仅在命中策略指定节点/组时为 `Some` (监控展示 `PROXY (标签)`)。
+    pub fn resolve_outbound_pool(
+        &self,
+        target_node: Option<&str>,
+    ) -> Option<(Arc<WarmPool>, Option<String>)> {
+        let primary = self.primary_pool()?;
+        let target = target_node.map(str::trim).filter(|s| !s.is_empty());
+        let Some(target) = target else {
+            return Some((primary, None));
+        };
+
+        // ── 地区优选组: "group:<名称>" (前缀忽略大小写) ──
+        if let Some(group_name) = strip_group_prefix(target) {
+            return self.resolve_group_pool(&primary, group_name);
+        }
+
+        // ── 单个策略指定出口节点 ──
+        let all_nodes = crate::failover::node_list();
+        match crate::direct::match_node_by_name(&all_nodes, target) {
+            Some(entry) => {
+                let pool = self.get_or_create_node_pool(entry, &primary);
+                Some((pool, Some(crate::direct::node_display_name(entry))))
+            }
+            None => {
+                // 注意: 目标可能是用户自定义名称或 host:port, 后者可能含真实端点,
+                // 日志只记录"未找到"事实不打印原文 (脱敏)。
+                tracing::debug!("[Engine] 策略指定出口节点未找到, 回落主池");
+                Some((primary, None))
+            }
+        }
+    }
+
+    /// 地区优选组解析: 成员候选 → Fallback / Urltest 选路 → 懒建/复用副池。
+    fn resolve_group_pool(
+        &self,
+        primary: &Arc<WarmPool>,
+        group_name: &str,
+    ) -> Option<(Arc<WarmPool>, Option<String>)> {
+        let Some(group) = crate::direct::get_node_group(group_name) else {
+            tracing::debug!("[Engine] 地区优选组未找到, 回落主池: {group_name}");
+            return Some((Arc::clone(primary), None));
+        };
+        let all_nodes = crate::failover::node_list();
+        let candidates = crate::direct::resolve_group_members(&group, &all_nodes);
+        if candidates.is_empty() {
+            tracing::warn!("[Engine] 地区优选组无可用成员, 回落主池: {}", group.name);
+            return Some((Arc::clone(primary), None));
+        }
+        let cand_refs: Vec<&NodeEntry> = candidates.iter().collect();
+        let selected = match group.mode {
+            crate::direct::GroupMode::Fallback => self.select_fallback_member(&cand_refs),
+            crate::direct::GroupMode::Urltest => self.select_urltest_member(&cand_refs, &group),
+        };
+        let entry = selected?; // 候选非空, 选路必返回 Some
+        let pool = self.get_or_create_node_pool(entry, primary);
+        Some((
+            pool,
+            Some(format!(
+                "{}→{}",
+                group.name,
+                crate::direct::node_display_name(entry)
+            )),
+        ))
+    }
+
+    /// Fallback: 按候选顺序选首个健康成员 (尚未建副池视为待建可用;
+    /// 已有副池且不健康则跳过试下一个); 全不健康回落首个候选。
+    fn select_fallback_member<'a>(&self, candidates: &[&'a NodeEntry]) -> Option<&'a NodeEntry> {
+        for c in candidates {
+            if self.member_available(&c.uri) {
+                return Some(c);
+            }
+        }
+        candidates.first().copied()
+    }
+
+    /// Urltest: 0ms 非阻塞快路径 (缓存胜出者 → 已知最低延迟健康成员 → 首候选,
+    /// 绝不阻塞首包); 需要时触发后台探测任务更新胜出者。
+    fn select_urltest_member<'a>(
+        &self,
+        candidates: &[&'a NodeEntry],
+        group: &crate::direct::NodeGroupConfig,
+    ) -> Option<&'a NodeEntry> {
+        let group_key = group.name.trim().to_ascii_lowercase();
+        let state = {
+            let states = self.group_states.read().unwrap_or_else(|e| e.into_inner());
+            states.get(group_key.as_str()).cloned()
+        };
+
+        // ── 0ms 非阻塞快路径 ──
+        let (selected, need_probe) = {
+            let data_guard = state
+                .as_ref()
+                .map(|st| st.inner.lock().unwrap_or_else(|e| e.into_inner()));
+            // 1. 缓存胜出者仍在候选且健康 → 沿用
+            let mut picked: Option<&'a NodeEntry> = None;
+            if let Some(w) = data_guard.as_ref().and_then(|d| d.winner_uri.as_deref()) {
+                if let Some(c) = candidates.iter().copied().find(|c| c.uri == w) {
+                    if self.member_available(&c.uri) {
+                        picked = Some(c);
+                    }
+                }
+            }
+            // 2. 否则取 member_rtts 中已知最低延迟的健康成员
+            if picked.is_none() {
+                if let Some(d) = data_guard.as_ref() {
+                    picked = candidates
+                        .iter()
+                        .copied()
+                        .filter(|c| self.member_available(&c.uri))
+                        .filter_map(|c| {
+                            d.member_rtts
+                                .get(c.uri.as_str())
+                                .and_then(|rtt| *rtt)
+                                .map(|rtt| (rtt, c))
+                        })
+                        .min_by_key(|(rtt, _)| *rtt)
+                        .map(|(_, c)| c);
+                }
+            }
+            // 3. 否则首候选 (绝不阻塞首包, 后台探测为下次更新)
+            let picked = picked.or_else(|| candidates.first().copied());
+
+            // ── 探测触发: 从未探测 / 超过 TTL / 当前胜出者已不健康或脱离候选 ──
+            let need_probe = match data_guard.as_ref() {
+                None => true,
+                Some(d) => {
+                    let expired = d
+                        .last_probed
+                        .map(|t| t.elapsed() > GROUP_PROBE_TTL)
+                        .unwrap_or(true);
+                    let winner_bad = d
+                        .winner_uri
+                        .as_deref()
+                        .map(|w| {
+                            !candidates.iter().any(|c| c.uri == w) || !self.member_available(w)
+                        })
+                        .unwrap_or(false);
+                    expired || winner_bad
+                }
+            };
+            (picked, need_probe)
+        };
+        if need_probe {
+            let owned_candidates: Vec<NodeEntry> =
+                candidates.iter().map(|c| (*c).clone()).collect();
+            self.spawn_group_probe(&group_key, owned_candidates, group.tolerance_ms);
+        }
+        selected
+    }
+
+    /// 触发后台分组探测 (同组至多一个, CAS 抢 `probing` 位):
+    /// 并发上限 4 个候选各测实际 Mirage 握手 RTT (3s 超时), 完成后用
+    /// [`select_urltest_winner`] 防抖更新胜出者。停机后 `shutdown_flag` 置位,
+    /// 任务立即退出, 绝不向已停机引擎写回状态。
+    fn spawn_group_probe(&self, group_key: &str, candidates: Vec<NodeEntry>, tolerance_ms: u64) {
+        // 取/建分组状态并 CAS 抢占探测位 (已有探测在跑则不重入)
+        let state = {
+            let mut states = self.group_states.write().unwrap_or_else(|e| e.into_inner());
+            let st = states.entry(group_key.to_string()).or_default();
+            if st.probing.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            Arc::clone(st)
+        };
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // 无 tokio runtime 上下文 (理论上不会发生在数据面): 释放探测位
+            state.probing.store(false, Ordering::SeqCst);
+            return;
+        };
+
+        // 触发探测时刻的可用性快照 (探测完成写回时判定当前胜出者健康)
+        let availability: HashMap<String, bool> = candidates
+            .iter()
+            .map(|c| (c.uri.clone(), self.member_available(&c.uri)))
+            .collect();
+        let shutdown_flag = Arc::clone(&self.shutdown_flag);
+        handle.spawn(async move {
+            // 无论成功/取消/panic 都复原 probing 标志
+            struct ProbeGuard<'a>(&'a AtomicBool);
+            impl Drop for ProbeGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = ProbeGuard(&state.probing);
+
+            if shutdown_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            // 并发上限 4 (对齐 pick_best_node, 防大候选列表打爆 FD 或触发服务端限流)
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut tasks = Vec::new();
+            for node in candidates.iter() {
+                let node = node.clone();
+                let sem2 = Arc::clone(&sem);
+                let flag = Arc::clone(&shutdown_flag);
+                tasks.push(tokio::spawn(async move {
+                    if flag.load(Ordering::SeqCst) {
+                        return (node.uri, None);
+                    }
+                    let _permit = sem2.acquire().await;
+                    let rtt = probe_node_rtt(&node.uri).await;
+                    (node.uri, rtt)
+                }));
+            }
+            let mut rtts: HashMap<String, Option<u64>> = HashMap::new();
+            for t in tasks {
+                if let Ok((uri, rtt)) = t.await {
+                    rtts.insert(uri, rtt);
+                }
+            }
+            // 停机守卫: 绝不向已停机引擎写回状态
+            if shutdown_flag.load(Ordering::SeqCst) {
+                return;
+            }
+
+            // 防抖选择胜出者并写回分组状态
+            let cand_refs: Vec<&NodeEntry> = candidates.iter().collect();
+            let mut data = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let current_uri = data.winner_uri.clone();
+            let current_healthy = current_uri
+                .as_deref()
+                .map(|w| availability.get(w).copied().unwrap_or(true))
+                .unwrap_or(true);
+            let winner = select_urltest_winner(
+                &cand_refs,
+                &rtts,
+                current_uri.as_deref(),
+                current_healthy,
+                tolerance_ms,
+            );
+            data.winner_uri = winner.map(|w| w.uri.clone());
+            data.winner_name = winner.map(crate::direct::node_display_name);
+            data.winner_rtt_ms = winner.and_then(|w| rtts.get(w.uri.as_str()).and_then(|r| *r));
+            data.member_rtts = rtts;
+            data.last_probed = Some(Instant::now());
+        });
+    }
+
+    /// 获取或懒建目标节点的副池:
+    /// - 与主节点同 `(host, port, password, sni, pfs)` → 直接复用主池 (不建第二份);
+    /// - 已建 → 复用;
+    /// - 否则懒建容量 `primary_pool_size.clamp(2, 6)` 的轻量副池。
+    ///
+    /// URI 不可解析或无 tokio runtime 上下文时平滑回落主池。
+    fn get_or_create_node_pool(&self, entry: &NodeEntry, primary: &Arc<WarmPool>) -> Arc<WarmPool> {
+        let Ok(uri_parsed) = crate::node_uri::NodeUri::parse(&entry.uri) else {
+            tracing::debug!("[Engine] 目标节点 URI 不可解析, 回落主池");
+            return Arc::clone(primary);
+        };
+        let sig = node_signature(
+            &uri_parsed.host,
+            uri_parsed.port,
+            &uri_parsed.password,
+            &uri_parsed.sni,
+            uri_parsed.pfs.unwrap_or(false),
+        );
+        if self.primary_node_uri.as_deref() == Some(sig.as_str()) {
+            // 与主节点完全相同 → 复用主池, 绝不重复建第二份池
+            return Arc::clone(primary);
+        }
+        // WarmPool::new 内部 tokio::spawn 启动后台协程, 需要 runtime 上下文
+        if tokio::runtime::Handle::try_current().is_err() {
+            tracing::debug!("[Engine] 无 tokio runtime 上下文, 无法懒建副池, 回落主池");
+            return Arc::clone(primary);
+        }
+        let cap = self.primary_pool_size.clamp(2, 6);
+        let mut pools = self
+            .secondary_pools
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = pools.get(&entry.uri) {
+            return Arc::clone(&existing.pool);
+        }
+        let cfg = Arc::new(PoolConfig {
+            server_host: uri_parsed.host.clone(),
+            server_port: uri_parsed.port,
+            password: uri_parsed.password.clone(),
+            camouflage_host: uri_parsed.sni.clone(),
+            pool_size: cap,
+            underlying: None,
+            pfs: uri_parsed.pfs.unwrap_or(false),
+        });
+        let brutal_state = Arc::new(BrutalState {
+            configured_rate: None,
+            current_rate: Arc::new(std::sync::atomic::AtomicU64::new(8_000_000)),
+            base_rtt: None,
+            active_fds: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        });
+        let pool = Arc::new(WarmPool::new(cfg, brutal_state));
+        tracing::info!(
+            "[Engine] 已按需懒建轻量副池 (容量 {}): {}",
+            cap,
+            crate::direct::node_display_name(entry)
+        );
+        pools.insert(
+            entry.uri.clone(),
+            SecondaryPoolEntry {
+                pool: Arc::clone(&pool),
+                node_name: crate::direct::node_display_name(entry),
+            },
+        );
+        pool
     }
 }
 
@@ -452,5 +1027,126 @@ mod probe_tests {
             survived,
             "new_for_probe 不得重置 monitor 会话 (连续 5 次尝试隧道活跃时间戳均被清零)"
         );
+    }
+}
+
+#[cfg(test)]
+mod multi_outbound_tests {
+    use super::*;
+
+    fn mk_entry(name: &str, ip: &str, port: u16) -> NodeEntry {
+        const SCHEME: &str = "mirage://";
+        NodeEntry {
+            uri: format!("{SCHEME}testpw@{ip}:{port}?sni=example.com"),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn select_urltest_winner_hysteresis_and_failover() {
+        let a = mk_entry("JP-A", "203.0.113.10", 443);
+        let b = mk_entry("JP-B", "203.0.113.11", 443);
+        let c = mk_entry("JP-C", "203.0.113.12", 443);
+        let cands = [&a, &b, &c];
+
+        // 1. 首次无 current: 选最低延迟
+        let mut rtts = HashMap::new();
+        rtts.insert(a.uri.clone(), Some(120));
+        rtts.insert(b.uri.clone(), Some(65));
+        rtts.insert(c.uri.clone(), None);
+        let w = select_urltest_winner(&cands, &rtts, None, true, 50).unwrap();
+        assert_eq!(w.name, "JP-B");
+
+        // 2. 防抖容差内 (current=JP-A 100ms, best=JP-B 65ms, diff=35 <= tolerance 50) → 保持 JP-A
+        rtts.insert(a.uri.clone(), Some(100));
+        let w = select_urltest_winner(&cands, &rtts, Some(&a.uri), true, 50).unwrap();
+        assert_eq!(w.name, "JP-A", "容差内应保持当前健康胜出者避免抖动");
+
+        // 3. 超出容差 (current=JP-A 130ms, best=JP-B 65ms, diff=65 > 50) → 切换 JP-B
+        rtts.insert(a.uri.clone(), Some(130));
+        let w = select_urltest_winner(&cands, &rtts, Some(&a.uri), true, 50).unwrap();
+        assert_eq!(w.name, "JP-B", "超过防抖容差必须切到更低延迟节点");
+
+        // 4. 当前胜出者不健康 → 即使在容差内也立即切换
+        rtts.insert(a.uri.clone(), Some(80));
+        let w = select_urltest_winner(&cands, &rtts, Some(&a.uri), false, 50).unwrap();
+        assert_eq!(w.name, "JP-B", "当前胜出者不健康必须立即切换");
+
+        // 5. 全部探测失败 → 回落首候选
+        let all_fail: HashMap<String, Option<u64>> =
+            cands.iter().map(|e| (e.uri.clone(), None)).collect();
+        let w = select_urltest_winner(&cands, &all_fail, Some(&b.uri), true, 50).unwrap();
+        assert_eq!(w.name, "JP-A");
+    }
+
+    #[tokio::test]
+    async fn resolve_outbound_pool_lazy_dedup_group_and_shutdown() {
+        let _guard = crate::direct::acquire_test_guard();
+        let primary_info = NodeInfo {
+            tag: "proxy-443".to_string(),
+            server: "203.0.113.10".to_string(),
+            server_port: 443,
+            password: "pw".to_string(),
+            sni: "example.com".to_string(),
+            pool_size: 32,
+            pfs: false,
+            udp_mux: None,
+        };
+        let engine = Engine::build_for_swap(&primary_info).expect("engine build");
+        let primary_pool = engine.primary_pool().expect("primary pool");
+
+        let nodes_json = r#"[
+            {"name":"Primary-HK","uri":"mirage://pw@203.0.113.10:443?sni=example.com"},
+            {"name":"US-AI-1","uri":"mirage://pw@198.51.100.1:443?sni=example.com"},
+            {"name":"US-AI-2","uri":"mirage://pw@198.51.100.2:443?sni=example.com"}
+        ]"#;
+        assert_eq!(crate::failover::set_node_list(nodes_json), Some(3));
+        assert!(crate::direct::set_custom_rules(
+            r#"{
+                "default_action":"proxy",
+                "rules":[],
+                "node_groups":[
+                    {"name":"美国备选","mode":"fallback","nodes":["US-AI-1","US-AI-2"],"filter":"","tolerance_ms":50},
+                    {"name":"美国优选","mode":"urltest","nodes":[],"filter":"(?i)^US-AI-","tolerance_ms":50}
+                ]
+            }"#
+        ));
+
+        // 1. 不存在的目标 → 回落主池且无副池创建
+        let (p0, lbl0) = engine.resolve_outbound_pool(Some("NoSuchNode")).unwrap();
+        assert!(Arc::ptr_eq(&p0, &primary_pool));
+        assert!(lbl0.is_none());
+        assert_eq!(engine.secondary_pools.read().unwrap().len(), 0);
+
+        // 2. 与主节点同签名 → 复用主池且无副池创建
+        let (p1, lbl1) = engine.resolve_outbound_pool(Some("Primary-HK")).unwrap();
+        assert!(Arc::ptr_eq(&p1, &primary_pool));
+        assert_eq!(lbl1.as_deref(), Some("Primary-HK"));
+        assert_eq!(engine.secondary_pools.read().unwrap().len(), 0);
+
+        // 3. 指定其他单节点 → 懒建轻量副池
+        let (p2, lbl2) = engine.resolve_outbound_pool(Some("US-AI-1")).unwrap();
+        assert!(!Arc::ptr_eq(&p2, &primary_pool));
+        assert_eq!(lbl2.as_deref(), Some("US-AI-1"));
+        assert_eq!(engine.secondary_pools.read().unwrap().len(), 1);
+
+        // 4. Fallback 分组 → 复用已有健康的 US-AI-1 副池并带 "组→节点" 标签
+        let (p3, lbl3) = engine
+            .resolve_outbound_pool(Some("group:美国备选"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&p3, &p2));
+        assert_eq!(lbl3.as_deref(), Some("美国备选→US-AI-1"));
+
+        // 5. Urltest 分组 → 0ms 首包快路径返回首候选并带正确标签
+        let (p4, lbl4) = engine
+            .resolve_outbound_pool(Some("group:美国优选"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&p4, &p2));
+        assert_eq!(lbl4.as_deref(), Some("美国优选→US-AI-1"));
+
+        // 6. shutdown 清理全部副池
+        engine.shutdown();
+        assert_eq!(engine.secondary_pools.read().unwrap().len(), 0);
+        assert!(p2.is_shutdown());
     }
 }

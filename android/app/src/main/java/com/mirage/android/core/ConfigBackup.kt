@@ -3,6 +3,7 @@ package com.mirage.android.core
 import android.content.Context
 import com.mirage.android.data.model.AppFilterConfig
 import com.mirage.android.data.model.AppFilterMode
+import com.mirage.android.data.model.NodeGroup
 import com.mirage.android.data.model.Rule
 import com.mirage.android.data.model.RuleCondition
 import java.text.SimpleDateFormat
@@ -29,6 +30,7 @@ object ConfigBackup {
     data class BackupData(
         val nodes: List<NodeStore.Node> = emptyList(),
         val selectedIndex: Int? = null,
+        val nodeGroups: List<NodeGroup> = emptyList(),
         val rules: List<Rule> = emptyList(),
         val defaultAction: String? = null,
         val directDns: String? = null,
@@ -65,6 +67,9 @@ object ConfigBackup {
         }
         root.put("nodes", nodes)
         data.selectedIndex?.let { root.put("selected_index", it) }
+        if (data.nodeGroups.isNotEmpty()) {
+            root.put("node_groups", NodeGroupStore.toJsonArray(data.nodeGroups))
+        }
 
         val rules = JSONArray()
         for (r in data.rules) {
@@ -76,6 +81,9 @@ object ConfigBackup {
                 .put("enabled", r.enabled)
                 .put("logic", normalizeLogic(r.logic))
                 .put("action", normalizeAction(r.action))
+            if (r.effectiveTargetNode.isNotEmpty()) {
+                ruleObj.put("target_node", r.effectiveTargetNode)
+            }
             val condArr = JSONArray()
             for (c in conds) {
                 condArr.put(JSONObject().put("type", c.type).put("pattern", c.pattern))
@@ -150,6 +158,8 @@ object ConfigBackup {
             null
         }
 
+        val nodeGroups = NodeGroupStore.parseGroupsArray(root.optJSONArray("node_groups"))
+
         val rules = mutableListOf<Rule>()
         root.optJSONArray("rules")?.let { arr ->
             for (i in 0 until arr.length()) {
@@ -203,6 +213,7 @@ object ConfigBackup {
         return BackupData(
             nodes = nodes,
             selectedIndex = selectedIndex,
+            nodeGroups = nodeGroups,
             rules = rules,
             defaultAction = defaultAction,
             directDns = directDns,
@@ -342,6 +353,22 @@ object ConfigBackup {
         return Pair(result, added)
     }
 
+    /** 合并/覆盖地区节点分组列表，按分组名忽略大小写去重。 */
+    internal fun mergeNodeGroups(
+        existing: List<NodeGroup>,
+        incoming: List<NodeGroup>,
+        overwrite: Boolean,
+    ): List<NodeGroup> {
+        val result = if (overwrite) mutableListOf() else existing.toMutableList()
+        for (g in incoming) {
+            val cleanName = g.name.trim()
+            if (cleanName.isEmpty()) continue
+            if (result.any { it.name.equals(cleanName, ignoreCase = true) }) continue
+            result.add(g.copy(name = cleanName))
+        }
+        return result
+    }
+
     /** 合并/覆盖规则列表，返回 (最终列表, 新增规则数)。 */
     internal fun mergeRules(
         existing: List<Rule>,
@@ -374,6 +401,7 @@ object ConfigBackup {
         val data = BackupData(
             nodes = NodeStore.getNodes(ctx),
             selectedIndex = NodeStore.getSelected(ctx),
+            nodeGroups = NodeGroupStore.getGroups(ctx),
             rules = RuleStore.getRules(ctx),
             defaultAction = RuleStore.getDefaultAction(ctx),
             directDns = dnsPrefs.getString("direct_dns", "223.5.5.5") ?: "223.5.5.5",
@@ -415,6 +443,12 @@ object ConfigBackup {
             replaceExisting = overwrite,
         )
         NodeStore.setSelected(ctx, resolvedSelected)
+
+        // 地区优选分组
+        if (overwrite || data.nodeGroups.isNotEmpty()) {
+            val mergedGroups = mergeNodeGroups(NodeGroupStore.getGroups(ctx), data.nodeGroups, overwrite)
+            NodeGroupStore.saveGroups(ctx, mergedGroups)
+        }
 
         // 规则
         val (mergedRules, ruleCount) = mergeRules(RuleStore.getRules(ctx), data.rules, overwrite)
@@ -463,6 +497,7 @@ object ConfigBackup {
         val enabled = o.optBoolean("enabled", true)
         val logic = normalizeLogic(optNonNullString(o, "logic") ?: "OR")
         val action = normalizeAction(optNonNullString(o, "action") ?: "proxy")
+        val targetNode = if (action == "proxy") (optNonNullString(o, "target_node") ?: "") else ""
 
         val conditions = mutableListOf<RuleCondition>()
         val condArr = o.optJSONArray("conditions")
@@ -483,6 +518,7 @@ object ConfigBackup {
                 logic = logic,
                 conditions = conditions,
                 action = action,
+                targetNode = targetNode,
             )
         }
 
@@ -501,6 +537,7 @@ object ConfigBackup {
             kind = kind,
             pattern = pat,
             action = action,
+            targetNode = targetNode,
         )
     }
 

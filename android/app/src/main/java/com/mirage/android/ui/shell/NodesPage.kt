@@ -26,18 +26,24 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog as ComposeAlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,10 +60,13 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.mirage.android.R
 import com.mirage.android.data.model.Node
+import com.mirage.android.data.model.NodeGroup
 import com.mirage.android.ui.NodeEditDialog
 import com.mirage.android.ui.theme.mirage
 import com.mirage.android.data.repository.NodeRepository
@@ -85,12 +94,16 @@ fun NodesPage(
 ) {
     val context = LocalContext.current
     val nodes by viewModel.nodes.collectAsStateWithLifecycle()
+    val nodeGroups by viewModel.nodeGroups.collectAsStateWithLifecycle()
     val selectedIndex by viewModel.selectedIndex.collectAsStateWithLifecycle()
     val testingAll by viewModel.isTestingAll.collectAsStateWithLifecycle()
     val autoSelect by viewModel.isAutoSelect.collectAsStateWithLifecycle()
     val testMethod by viewModel.testMethod.collectAsStateWithLifecycle()
     val poolSize by viewModel.poolSize.collectAsStateWithLifecycle()
     var qrShareNode by remember { mutableStateOf<Node?>(null) }
+    var editingGroup by remember { mutableStateOf<NodeGroup?>(null) }
+    var showGroupDialog by remember { mutableStateOf(false) }
+    var deletingGroup by remember { mutableStateOf<NodeGroup?>(null) }
 
     Column(
         modifier = modifier
@@ -102,11 +115,18 @@ fun NodesPage(
                 .fillMaxWidth()
                 .padding(end = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Box(Modifier.weight(1f)) {
                 PageHeader(title = stringResource(R.string.nav_nodes_title))
             }
             if (nodes.isNotEmpty()) {
+                ActionChip(
+                    label = stringResource(R.string.nodes_group_add),
+                ) {
+                    editingGroup = null
+                    showGroupDialog = true
+                }
                 ActionChip(
                     label = stringResource(R.string.nodes_sort_latency),
                 ) {
@@ -197,6 +217,34 @@ fun NodesPage(
                 ),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (nodeGroups.isNotEmpty()) {
+                    item(key = "section_node_groups_header") {
+                        Text(
+                            text = stringResource(R.string.nodes_groups_header),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.mirage.inkSecondary,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(start = 4.dp, top = 2.dp, bottom = 2.dp),
+                        )
+                    }
+                    items(nodeGroups, key = { g -> "grp_${g.id}" }) { group ->
+                        NodeGroupRow(
+                            group = group,
+                            allNodes = nodes,
+                            onEdit = {
+                                editingGroup = group
+                                showGroupDialog = true
+                            },
+                            onDelete = { deletingGroup = group },
+                        )
+                    }
+                    item(key = "section_node_groups_divider") {
+                        HorizontalDivider(
+                            color = MaterialTheme.mirage.outline.copy(alpha = 0.6f),
+                            modifier = Modifier.padding(vertical = 4.dp),
+                        )
+                    }
+                }
                 itemsIndexed(nodes, key = { index, node -> "${index}_${node.uri}" }) { index, node ->
                     NodeRow(
                         node = node,
@@ -230,6 +278,403 @@ fun NodesPage(
             onDismiss = { qrShareNode = null },
         )
     }
+
+    if (showGroupDialog) {
+        NodeGroupEditDialog(
+            existing = editingGroup,
+            allNodes = nodes,
+            onDismiss = { showGroupDialog = false },
+            onSave = { group ->
+                viewModel.saveNodeGroup(group)
+                Toast.makeText(context, R.string.nodes_group_saved, Toast.LENGTH_SHORT).show()
+                showGroupDialog = false
+            },
+        )
+    }
+
+    deletingGroup?.let { group ->
+        val colors = MaterialTheme.mirage
+        ComposeAlertDialog(
+            onDismissRequest = { deletingGroup = null },
+            title = {
+                Text(
+                    text = stringResource(R.string.nodes_group_delete),
+                    color = colors.ink,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.nodes_group_delete_msg, group.name),
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteNodeGroup(group.id)
+                        Toast.makeText(context, R.string.nodes_group_deleted, Toast.LENGTH_SHORT).show()
+                        deletingGroup = null
+                    },
+                ) {
+                    Text(stringResource(R.string.delete), color = colors.error, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingGroup = null }) {
+                    Text(stringResource(R.string.cancel), color = colors.inkSecondary)
+                }
+            },
+            containerColor = colors.card,
+        )
+    }
+}
+
+@Composable
+private fun NodeGroupRow(
+    group: NodeGroup,
+    allNodes: List<Node>,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = MaterialTheme.mirage
+    val members = remember(group, allNodes) { group.resolveMembers(allNodes) }
+    val memberPreview = remember(members) {
+        members.take(3).joinToString(" · ") { it.displayName } +
+            if (members.size > 3) " +${members.size - 3}" else ""
+    }
+    val deleteDesc = stringResource(R.string.nodes_group_delete)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.card)
+            .border(1.dp, colors.outline, RoundedCornerShape(14.dp))
+            .clickable(onClick = onEdit)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "⚡ ${group.name}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.ink,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(colors.accentTint)
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (group.isUrltest) R.string.nodes_group_badge_urltest
+                            else R.string.nodes_group_badge_fallback,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.blue,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = buildString {
+                    append(stringResource(R.string.nodes_group_matched_fmt, members.size))
+                    if (memberPreview.isNotEmpty()) {
+                        append(" · ")
+                        append(memberPreview)
+                    }
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (members.isEmpty()) colors.error else colors.inkSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        Box(
+            modifier = Modifier
+                .defaultMinSize(minWidth = 40.dp, minHeight = 40.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onDelete)
+                .semantics { contentDescription = deleteDesc },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "✕",
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.inkSecondary,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun NodeGroupEditDialog(
+    existing: NodeGroup?,
+    allNodes: List<Node>,
+    onDismiss: () -> Unit,
+    onSave: (NodeGroup) -> Unit,
+) {
+    val colors = MaterialTheme.mirage
+    val context = LocalContext.current
+    var name by remember(existing?.id) { mutableStateOf(existing?.name.orEmpty()) }
+    var mode by remember(existing?.id) { mutableStateOf(existing?.normalizedMode ?: NodeGroup.MODE_URLTEST) }
+    var filter by remember(existing?.id) { mutableStateOf(existing?.filter.orEmpty()) }
+    val selectedNodes = remember(existing?.id) {
+        mutableStateListOf<String>().apply {
+            existing?.nodes?.let { addAll(it) }
+        }
+    }
+
+    val previewGroup = NodeGroup(
+        name = name.trim(),
+        mode = mode,
+        nodes = selectedNodes.toList(),
+        filter = filter.trim(),
+    )
+    val matchedMembers = remember(previewGroup, allNodes) { previewGroup.resolveMembers(allNodes) }
+
+    ComposeAlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = stringResource(if (existing == null) R.string.nodes_group_add else R.string.nodes_group_edit),
+                style = MaterialTheme.typography.titleLarge,
+                color = colors.ink,
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // 快捷地区预设
+                Text(
+                    text = stringResource(R.string.nodes_group_presets_label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.inkSecondary,
+                    fontWeight = FontWeight.Bold,
+                )
+                NodeGroup.REGION_PRESETS.chunked(3).forEach { rowPresets ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        rowPresets.forEach { preset ->
+                            val regionLabel = stringResource(preset.labelRes)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.pillBg)
+                                    .border(1.dp, colors.pillStroke, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        name = context.getString(R.string.region_group_name_fmt, regionLabel)
+                                        filter = preset.filterRegex
+                                    }
+                                    .padding(vertical = 7.dp, horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "${preset.badge} $regionLabel",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 分组名称
+                Text(
+                    text = stringResource(R.string.nodes_group_name_label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.inkSecondary,
+                    fontWeight = FontWeight.Bold,
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    placeholder = {
+                        Text(
+                            text = stringResource(R.string.nodes_group_name_hint),
+                            fontSize = 13.sp,
+                            color = colors.inkSecondary,
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = colors.ink,
+                        unfocusedTextColor = colors.ink,
+                        focusedBorderColor = colors.blue,
+                        unfocusedBorderColor = colors.outline,
+                    ),
+                )
+
+                // 选路策略
+                Text(
+                    text = stringResource(R.string.nodes_group_mode_label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.inkSecondary,
+                    fontWeight = FontWeight.Bold,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        NodeGroup.MODE_URLTEST to R.string.nodes_group_mode_urltest,
+                        NodeGroup.MODE_FALLBACK to R.string.nodes_group_mode_fallback,
+                    ).forEach { (mKey, labelRes) ->
+                        val selected = mode == mKey
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (selected) colors.accentTint else colors.pillBg)
+                                .border(1.dp, if (selected) colors.blue else colors.pillStroke, RoundedCornerShape(8.dp))
+                                .clickable { mode = mKey }
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(labelRes),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) colors.blue else colors.ink,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                // 正则自动匹配
+                Text(
+                    text = stringResource(R.string.nodes_group_filter_label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.inkSecondary,
+                    fontWeight = FontWeight.Bold,
+                )
+                OutlinedTextField(
+                    value = filter,
+                    onValueChange = { filter = it },
+                    placeholder = {
+                        Text(
+                            text = stringResource(R.string.nodes_group_filter_hint),
+                            fontSize = 13.sp,
+                            color = colors.inkSecondary,
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = colors.ink,
+                        unfocusedTextColor = colors.ink,
+                        focusedBorderColor = colors.blue,
+                        unfocusedBorderColor = colors.outline,
+                    ),
+                )
+
+                // 手动勾选成员
+                Text(
+                    text = stringResource(R.string.nodes_group_members_label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.inkSecondary,
+                    fontWeight = FontWeight.Bold,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    allNodes.forEach { n ->
+                        val label = n.displayName
+                        val checked = selectedNodes.any { it.equals(label, ignoreCase = true) }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (checked) colors.accentTint else colors.pillBg.copy(alpha = 0.45f))
+                                .clickable {
+                                    if (checked) {
+                                        selectedNodes.removeAll { it.equals(label, ignoreCase = true) }
+                                    } else {
+                                        selectedNodes.add(label)
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (checked) "☑" else "☐",
+                                color = if (checked) colors.blue else colors.inkSecondary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+
+                // 实时匹配预览
+                Text(
+                    text = stringResource(R.string.nodes_group_matched_fmt, matchedMembers.size),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (matchedMembers.isNotEmpty()) colors.connected else colors.error,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val trimmed = name.trim()
+                    if (trimmed.isEmpty()) {
+                        Toast.makeText(context, R.string.nodes_group_need_name, Toast.LENGTH_SHORT).show()
+                        return@TextButton
+                    }
+                    val saved = (existing ?: NodeGroup()).copy(
+                        name = trimmed,
+                        mode = mode,
+                        nodes = selectedNodes.toList(),
+                        filter = filter.trim(),
+                    )
+                    onSave(saved)
+                },
+            ) {
+                Text(stringResource(R.string.save), color = colors.blue, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel), color = colors.inkSecondary)
+            }
+        },
+        containerColor = colors.card,
+    )
 }
 
 @Composable

@@ -35,17 +35,66 @@ class GeoIntegrityPolicyTest {
 
     @Test
     fun builtinFallbackMirrorsRequireIntegrityCheck() {
-        // updateGeoFiles 会无条件追加这两组回退镜像，它们同样属于内置信任域
-        assertTrue(
-            GeoManager.isBuiltinUrl(
-                "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat"
-            )
+        // Loyalsoldier 系全部内置回退镜像必须纳入强制 SHA-256 校验集合
+        val mirrors = listOf(
+            "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+            "https://gcore.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+            "https://testingcf.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+            "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+            "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geosite.dat",
+            "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
+            "https://gcore.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
+            "https://testingcf.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
+            "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
+            "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip.dat",
         )
-        assertTrue(
-            GeoManager.isBuiltinUrl(
-                "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip.dat"
-            )
+        for (url in mirrors) {
+            assertTrue("内置镜像未被识别为内置源: $url", GeoManager.isBuiltinUrl(url))
+        }
+    }
+
+    @Test
+    fun mirrorListIsolatesNonLoyalsoldierSources() {
+        val fastly = GeoManager.BUILTIN_SOURCES.first { it.id == "fastly_cdn" }
+        val loyalMirrors = GeoManager.buildMirrorsFor(fastly, isGeosite = true)
+        assertEquals(5, loyalMirrors.size)
+        assertEquals(fastly.geositeUrl, loyalMirrors.first())
+        assertTrue(loyalMirrors.all { GeoManager.isBuiltinUrl(it) })
+
+        val v2fly = GeoManager.BUILTIN_SOURCES.first { it.id == "v2fly" }
+        val v2flyMirrors = GeoManager.buildMirrorsFor(v2fly, isGeosite = true)
+        assertEquals(listOf(v2fly.geositeUrl), v2flyMirrors)
+
+        val custom = GeoManager.GeoSource(
+            id = "custom_1",
+            name = "Custom",
+            geositeUrl = "https://mirror.example.com/geosite.dat",
+            geoipUrl = "https://mirror.example.com/geoip.dat",
+            isBuiltin = false,
         )
+        assertEquals(listOf(custom.geositeUrl), GeoManager.buildMirrorsFor(custom, isGeosite = true))
+        assertEquals(listOf(custom.geoipUrl), GeoManager.buildMirrorsFor(custom, isGeosite = false))
+    }
+
+    @Test
+    fun autoUpdatePolicyRespectsIntervalAndReadiness() {
+        val hour = 3600L * 1000L
+        val now = 1_700_000_000_000L
+
+        // 未就绪时：除 NEVER 外一律触发初始化
+        assertTrue(GeoManager.shouldAutoUpdate(false, GeoManager.AutoUpdateInterval.ON_START, 0L, now))
+        assertTrue(GeoManager.shouldAutoUpdate(false, GeoManager.AutoUpdateInterval.DAILY, now, now))
+        assertTrue(GeoManager.shouldAutoUpdate(false, GeoManager.AutoUpdateInterval.WEEKLY, now, now))
+        assertFalse(GeoManager.shouldAutoUpdate(false, GeoManager.AutoUpdateInterval.NEVER, 0L, now))
+
+        // 已就绪时：严格按间隔触发
+        assertFalse(GeoManager.shouldAutoUpdate(true, GeoManager.AutoUpdateInterval.NEVER, 0L, now))
+        assertFalse(GeoManager.shouldAutoUpdate(true, GeoManager.AutoUpdateInterval.ON_START, now - 6 * hour, now))
+        assertTrue(GeoManager.shouldAutoUpdate(true, GeoManager.AutoUpdateInterval.ON_START, now - 12 * hour, now))
+        assertFalse(GeoManager.shouldAutoUpdate(true, GeoManager.AutoUpdateInterval.DAILY, now - 23 * hour, now))
+        assertTrue(GeoManager.shouldAutoUpdate(true, GeoManager.AutoUpdateInterval.DAILY, now - 24 * hour, now))
+        assertFalse(GeoManager.shouldAutoUpdate(true, GeoManager.AutoUpdateInterval.WEEKLY, now - 167 * hour, now))
+        assertTrue(GeoManager.shouldAutoUpdate(true, GeoManager.AutoUpdateInterval.WEEKLY, now - 168 * hour, now))
     }
 
     @Test
@@ -158,5 +207,80 @@ class GeoIntegrityPolicyTest {
         assertFalse(msgs[GeoManager.FailureReason.DIGEST_ABSENT]!!.contains("重试"))
         // 文案里要带上是哪个数据集
         msgs.values.forEach { assertTrue(it.startsWith("GeoIP 数据集")) }
+    }
+
+    // ── 双文件合并总进度 ──────────────────────────────────────────────
+
+    private val mb = 1024L * 1024L
+
+    /**
+     * GeoSite 阶段（stage 1）必须线性映射到总进度的 0..42%。
+     * 这一段一旦算错，双进度条会在第一个文件还没下完时就冲到中段，
+     * 用户会误以为马上要完成。
+     */
+    @Test
+    fun overallProgressGeositeStageSpansZeroToFortyTwo() {
+        val total = 12 * mb
+        assertEquals(0, GeoManager.computeOverallProgress(1, 0L, total, 0L))
+        assertEquals(21, GeoManager.computeOverallProgress(1, total / 2, total, 0L))
+        assertEquals(42, GeoManager.computeOverallProgress(1, total, total, 0L))
+    }
+
+    /**
+     * 上游不给 Content-Length 时按 12 MB 参考体积渐近估算：
+     * 0 字节起步必须是 0（不硬跳），且任何下载量都不得超过 40%。
+     */
+    @Test
+    fun overallProgressGeositeUnknownLengthIsCappedAtForty() {
+        assertEquals(0, GeoManager.computeOverallProgress(1, 0L, -1L, 0L))
+        assertEquals(0, GeoManager.computeOverallProgress(1, 0L, 0L, 0L))
+        assertEquals(40, GeoManager.computeOverallProgress(1, 12 * mb, -1L, 0L))
+        assertEquals(40, GeoManager.computeOverallProgress(1, 100 * mb, -1L, 0L))
+        val mid = GeoManager.computeOverallProgress(1, 6 * mb, -1L, 0L)
+        assertTrue("未知长度估算必须落在 (0, 40]，实际 $mid", mid in 1..40)
+    }
+
+    /**
+     * GeoIP 阶段（stage 2）在两个文件总长都已知时，必须按真实总字节数计算：
+     * 12 MB + 16 MB 时，GeoIP 0% -> 43%、50% -> 67%、100% -> 95%。
+     */
+    @Test
+    fun overallProgressGeoipUsesCombinedRealBytes() {
+        val siteTotal = 12 * mb
+        val ipTotal = 16 * mb
+        assertEquals(43, GeoManager.computeOverallProgress(2, 0L, ipTotal, siteTotal))
+        assertEquals(67, GeoManager.computeOverallProgress(2, 8 * mb, ipTotal, siteTotal))
+        assertEquals(95, GeoManager.computeOverallProgress(2, 16 * mb, ipTotal, siteTotal))
+    }
+
+    /** 未知长度时从 43% 起步渐近估算，钳制在 43..93%，不得越过安装段。 */
+    @Test
+    fun overallProgressGeoipUnknownLengthStaysWithinBounds() {
+        assertEquals(43, GeoManager.computeOverallProgress(2, 0L, -1L, 12 * mb))
+        assertEquals(43, GeoManager.computeOverallProgress(2, 0L, 0L, 0L))
+        assertEquals(93, GeoManager.computeOverallProgress(2, 16 * mb, -1L, 0L))
+        assertEquals(93, GeoManager.computeOverallProgress(2, 100 * mb, -1L, 0L))
+        val mid = GeoManager.computeOverallProgress(2, 8 * mb, -1L, 0L)
+        assertTrue(mid in 43..93)
+    }
+
+    /**
+     * 异常/超界字节输入（负数、Long.MAX_VALUE 溢出组合）不得让总进度越出 0..100；
+     * 非下载阶段（安装/完成）由调用方直接上报 96/100，纯函数返回 100。
+     */
+    @Test
+    fun overallProgressNeverEscapesZeroToHundredForOutliers() {
+        val outliers = listOf(
+            GeoManager.computeOverallProgress(1, -5L, -100L, 0L),
+            GeoManager.computeOverallProgress(1, Long.MAX_VALUE, 1L, 0L),
+            GeoManager.computeOverallProgress(1, Long.MAX_VALUE, -1L, 0L),
+            GeoManager.computeOverallProgress(2, -1L, 100L, -1L),
+            GeoManager.computeOverallProgress(2, Long.MAX_VALUE, 1L, Long.MAX_VALUE),
+            GeoManager.computeOverallProgress(2, Long.MAX_VALUE, -1L, Long.MAX_VALUE),
+            GeoManager.computeOverallProgress(2, 0L, 0L, 0L),
+            GeoManager.computeOverallProgress(99, 5L, 5L, 5L),
+        )
+        outliers.forEach { assertTrue("总进度越界: $it", it in 0..100) }
+        assertEquals(100, GeoManager.computeOverallProgress(3, 0L, 0L, 0L))
     }
 }

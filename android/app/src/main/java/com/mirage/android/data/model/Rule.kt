@@ -46,11 +46,27 @@ data class Rule(
     val kind: String = "suffix", // 兼容旧字段
     val pattern: String = "",    // 兼容旧字段
     val action: String = "direct", // "direct" | "proxy" | "block"
+    val targetNode: String = "",   // 仅 proxy 生效: 空=默认主节点, group:组名=地区优选组, 节点名=指定单节点
     val hits: Long = 0,           // 运行时统计
 ) {
     val isDirect: Boolean get() = action == "direct"
     val isBlock: Boolean get() = action == "block" || action == "reject"
     val isProxy: Boolean get() = !isDirect && !isBlock
+
+    /** 仅代理规则保留策略指定出口目标；其他动作或空白归一为空串（跟随默认主节点）。 */
+    val effectiveTargetNode: String get() = if (isProxy) targetNode.trim() else ""
+
+    val hasCustomTarget: Boolean get() = effectiveTargetNode.isNotEmpty()
+
+    val isGroupTarget: Boolean
+        get() = effectiveTargetNode.startsWith(NodeGroup.TARGET_PREFIX, ignoreCase = true)
+
+    val targetDisplayName: String
+        get() = if (isGroupTarget) {
+            effectiveTargetNode.substring(NodeGroup.TARGET_PREFIX.length).trim()
+        } else {
+            effectiveTargetNode
+        }
 
     val isComposite: Boolean get() = conditions.size > 1
 

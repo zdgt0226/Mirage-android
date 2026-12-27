@@ -28,7 +28,6 @@ use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use crate::engine::Engine;
-use crate::proxy::outbound::OutboundNode;
 use crate::tun::TunStack;
 
 const UDP_IDLE: Duration = Duration::from_secs(60);
@@ -217,9 +216,9 @@ async fn udp_flow_relay(
     };
     let flow_id = NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed);
 
-    // 复合分流规则决策
+    // 复合分流规则决策 (含可选策略指定出口节点/地区优选组)
     let reverse_domain = engine.fake_ip_reverse(&key.dst);
-    let (action, source, matched_rule) = crate::direct::route_decision_sourced(
+    let (action, source, matched_rule, target_node) = crate::direct::route_decision_full(
         reverse_domain.as_deref(),
         Some(key.dst),
         Some(key.dst_port),
@@ -302,15 +301,12 @@ async fn udp_flow_relay(
         }
     }
 
-    // 取出站节点
-    let node = match engine.outbounds.get(engine.default_tag()) {
-        Some(n) => n,
+    // 取出站节点池 (未指定/回落走默认主池; 指定单节点或 group:<名> 走懒加载轻量副池)
+    let (pool, exit_label) = match engine.resolve_outbound_pool(target_node.as_deref()) {
+        Some(res) => res,
         None => return,
     };
-    let leaf = node.resolve_leaf();
-    let OutboundNode::Mirage { pool, .. } = &*leaf else {
-        return;
-    };
+    let pool = &pool;
 
     // 目标描述: fake-IP → 域名 (ATYP=0x03); 否则裸 IP
     let (target_domain, target_ip) = if let Some(domain) = engine.fake_ip_reverse(&key.dst) {
@@ -330,12 +326,16 @@ async fn udp_flow_relay(
     } else {
         key.dst.to_string()
     };
+    let action_display = match &exit_label {
+        Some(lbl) => format!("PROXY ({lbl})"),
+        None => "PROXY".to_string(),
+    };
     let (cid, conn_up, conn_down, conn_abort) = crate::monitor::record_conn_start_with_app(
         "UDP",
         &target_display,
         &resolved_str,
         &matched_rule,
-        "PROXY",
+        &action_display,
         None,
     );
     let s_ip = key.src;

@@ -10,6 +10,198 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{info, warn};
 
 pub const ABSTRACT_SOCKET_NAME: &[u8] = b"mirage_cmd.sock";
+pub const INTERNAL_PROXY_SOCKET_NAME: &[u8] = b"mirage_internal_proxy.sock";
+
+/// 解析 `@mirage_internal_proxy.sock` 的单行握手请求 (`CONNECT <host>:<port>`)。
+///
+/// 安全边界 (仅服务本 App 内部 HTTPS 资源更新，如 Geo OTA):
+/// - 仅允许 443 端口；
+/// - 拒绝 IP 字面量、localhost、局域网/路由器域名、空白及控制字符 (严防 SSRF)。
+pub(crate) fn parse_internal_connect_request(line: &str) -> Option<(String, u16)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.len() > 300 {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("CONNECT ")?.trim();
+    let (host_raw, port_raw) = rest.rsplit_once(':')?;
+    let port: u16 = port_raw.parse().ok()?;
+    if port != 443 {
+        return None;
+    }
+    let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return None;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if crate::direct::is_lan_or_router_domain(&host) {
+        return None;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some((host, port))
+}
+
+/// 启动内部隧道代理服务端 (`@mirage_internal_proxy.sock`)。
+///
+/// 解决 Android `VpnService.Builder.addDisallowedApplication(packageName)` 导致本应用
+/// 自身（如 Geo OTA 更新）无法走活跃 Mirage 隧道的问题:
+/// - 仅监听 Linux/Android 抽象 Unix 域套接字，无对外 TCP 端口；
+/// - `SO_PEERCRED` 强制校验对端 UID 等于本进程 UID（零跨应用暴露）；
+/// - 仅放行公网域名 443 端口，通过当前活跃 `TunStack::engine()` 隧道直出。
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn start_internal_proxy_server(
+    stack: Arc<crate::tun::TunStack>,
+    stop_notify: Arc<tokio::sync::Notify>,
+    handle: Option<&tokio::runtime::Handle>,
+) {
+    #[cfg(target_os = "android")]
+    use std::os::android::net::SocketAddrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    let fut = async move {
+        let addr =
+            match std::os::unix::net::SocketAddr::from_abstract_name(INTERNAL_PROXY_SOCKET_NAME) {
+                Ok(a) => a,
+                Err(e) => {
+                    warn!("[INT-PROXY] 创建抽象 Unix 套接字地址失败: {e}");
+                    return;
+                }
+            };
+        let std_listener = match StdUnixListener::bind_addr(&addr) {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("[INT-PROXY] 绑定抽象 Unix 套接字失败: {e}");
+                return;
+            }
+        };
+        if let Err(e) = std_listener.set_nonblocking(true) {
+            warn!("[INT-PROXY] 设置非阻塞失败: {e}");
+            return;
+        }
+        let listener = match tokio::net::UnixListener::from_std(std_listener) {
+            Ok(l) => {
+                info!("[INT-PROXY] 内部隧道代理抽象套接字已就绪: @mirage_internal_proxy.sock");
+                l
+            }
+            Err(e) => {
+                warn!("[INT-PROXY] 转换为 tokio 监听器失败: {e}");
+                return;
+            }
+        };
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        loop {
+            tokio::select! {
+                _ = stop_notify.notified() => {
+                    info!("[INT-PROXY] 收到停止信号，退出内部隧道代理服务");
+                    break;
+                }
+                res = listener.accept() => {
+                    let (mut socket, _) = match res {
+                        Ok(c) => c,
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
+                    let my_uid = unsafe { libc::getuid() };
+                    match socket.peer_cred() {
+                        Ok(cred) if cred.uid() == my_uid => {}
+                        _ => {
+                            warn!("[INT-PROXY] 拒绝非同 UID 连接");
+                            continue;
+                        }
+                    }
+                    let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                        let _ = socket.write_all(b"ERR busy\n").await;
+                        continue;
+                    };
+                    let stack_c = Arc::clone(&stack);
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle_internal_proxy_client(socket, stack_c).await;
+                    });
+                }
+            }
+        }
+    };
+
+    if let Some(h) = handle {
+        h.spawn(fut);
+    } else if let Ok(h) = tokio::runtime::Handle::try_current() {
+        h.spawn(fut);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn start_internal_proxy_server(
+    _stack: Arc<crate::tun::TunStack>,
+    _stop_notify: Arc<tokio::sync::Notify>,
+    _handle: Option<&tokio::runtime::Handle>,
+) {
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn handle_internal_proxy_client(
+    mut socket: tokio::net::UnixStream,
+    stack: Arc<crate::tun::TunStack>,
+) {
+    use tokio::io::AsyncReadExt;
+
+    // 逐字节读首行 (上限 512 字节, 5s 超时), 避免 BufReader 预读吞掉后续 TLS ClientHello 字节
+    let mut header = Vec::with_capacity(96);
+    let read_res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut b = [0u8; 1];
+        while header.len() < 512 {
+            let n = socket.read(&mut b).await?;
+            if n == 0 {
+                break;
+            }
+            if b[0] == b'\n' {
+                break;
+            }
+            header.push(b[0]);
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+
+    if read_res.is_err() || matches!(read_res, Ok(Err(_))) {
+        return;
+    }
+    let line = String::from_utf8_lossy(&header);
+    let Some((host, port)) = parse_internal_connect_request(&line) else {
+        let _ = socket.write_all(b"ERR invalid\n").await;
+        return;
+    };
+
+    let target = crate::proxy::outbound::Address::Domain(host, port);
+    let mut upstream = match tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        stack.engine().connect(&target),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        _ => {
+            let _ = socket.write_all(b"ERR connect\n").await;
+            return;
+        }
+    };
+
+    if socket.write_all(b"OK\n").await.is_err() {
+        return;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream).await;
+}
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 static ACTIVE_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -314,5 +506,47 @@ mod tests {
         assert_eq!(ACTIVE_CLIENTS.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(g2);
         assert_eq!(ACTIVE_CLIENTS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_parse_internal_connect_request_guards() {
+        // 合法公网 443 域名
+        assert_eq!(
+            parse_internal_connect_request("CONNECT cdn.jsdelivr.net:443\r\n"),
+            Some(("cdn.jsdelivr.net".to_string(), 443))
+        );
+        assert_eq!(
+            parse_internal_connect_request("CONNECT RAW.GITHUBUSERCONTENT.COM.:443"),
+            Some(("raw.githubusercontent.com".to_string(), 443))
+        );
+        // 拒绝非 443 端口
+        assert_eq!(
+            parse_internal_connect_request("CONNECT cdn.jsdelivr.net:80"),
+            None
+        );
+        // 拒绝 IP 字面量与私有/局域网域名 (SSRF 防线)
+        assert_eq!(
+            parse_internal_connect_request("CONNECT 127.0.0.1:443"),
+            None
+        );
+        assert_eq!(
+            parse_internal_connect_request("CONNECT 203.0.113.10:443"),
+            None
+        );
+        assert_eq!(
+            parse_internal_connect_request("CONNECT localhost:443"),
+            None
+        );
+        assert_eq!(
+            parse_internal_connect_request("CONNECT nas.local:443"),
+            None
+        );
+        assert_eq!(
+            parse_internal_connect_request("CONNECT tplogin.cn:443"),
+            None
+        );
+        // 拒绝畸形/缺少前缀
+        assert_eq!(parse_internal_connect_request("GET / HTTP/1.1"), None);
+        assert_eq!(parse_internal_connect_request("CONNECT bad host:443"), None);
     }
 }

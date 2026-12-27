@@ -93,7 +93,11 @@ class VpnRepository(private val context: Context) {
     private val telemetryWakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val isAppForeground = AtomicBoolean(true)
     private val isMonitorActive = AtomicBoolean(false)
-    private val startedActivities = AtomicInteger(0)
+    // 用 Activity 实例身份集合替代计数器：VpnRepository 懒构造时可能已错过首个 Activity 的 onStart，
+    // 计数器方案会在跳入二级页面 (GeoAssetActivity 等) 且首页 onStop 时误归零并提前解绑 CoreController。
+    private val startedActivityIds = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+    )
     private val startSequence = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile
     private var stopConfirmation: CompletableDeferred<Unit>? = null
@@ -103,33 +107,16 @@ class VpnRepository(private val context: Context) {
     init {
         (context.applicationContext as? Application)?.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) {
-                startedActivities.incrementAndGet()
+                startedActivityIds.add(System.identityHashCode(activity))
                 isAppForeground.set(true)
-                // 无条件调用: bind() 自身幂等 (bindRequested 守卫)。
-                //
-                // 不能写成「计数从 0 变 1 时才绑定」—— 本仓库是懒构造的
-                // (ViewModel 首次访问时), 注册生命周期回调时首个 Activity 的
-                // onStart 往往已经过去, 计数从一开始就少算一次。真机实测该偏差
-                // 会让回前台时 incrementAndGet() 得 0、条件不成立, 绑定永不恢复,
-                // 于是 CoreController.stop() 静默失效 —— 用户点断开没有反应。
                 CoreController.bind(context)
                 telemetryWakeChannel.trySend(Unit)
             }
             override fun onActivityStopped(activity: Activity) {
-                // 钳位到 0: 计数可能因上述偏差而偏低, 不钳位会变负并再也回不到 0
-                val remaining = startedActivities.updateAndGet { (it - 1).coerceAtLeast(0) }
-                if (remaining == 0) {
+                startedActivityIds.remove(System.identityHashCode(activity))
+                if (startedActivityIds.isEmpty()) {
                     isAppForeground.set(false)
-                    // 最后一个 Activity 不可见时解绑。
-                    //
-                    // 此前 bind 在 init 里、且 VpnRepository 是进程级单例, 于是
-                    // BIND_AUTO_CREATE 这条引用与 UI 进程同寿, :core 永不退出 ——
-                    // 真机实测: 断开 VPN 后 stopSelf 已生效 (dumpsys 无 started=true),
-                    // 进程却仍被 AppBindRecord 吊着。这正是 :core 的 SharedPreferences
-                    // 缓存永不刷新的根因。
-                    //
-                    // 解绑不影响运行中的 VPN: CoreService 是 started foreground service,
-                    // 只有 stopSelf/stopService 能终止它。
+                    // 最后一个 Activity 不可见时解绑 (不影响前台运行的 VPN)。
                     CoreController.unbind(context)
                 }
             }

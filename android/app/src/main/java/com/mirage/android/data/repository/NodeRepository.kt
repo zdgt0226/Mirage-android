@@ -2,7 +2,10 @@ package com.mirage.android.data.repository
 
 import android.content.Context
 import com.mirage.android.core.CoreController
+import com.mirage.android.core.NodeGroupStore
+import com.mirage.android.core.RuleStore
 import com.mirage.android.data.model.Node
+import com.mirage.android.data.model.NodeGroup
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
@@ -24,6 +27,9 @@ class NodeRepository(private val context: Context) {
 
     private val _nodes = MutableStateFlow<List<Node>>(emptyList())
     val nodes: StateFlow<List<Node>> = _nodes.asStateFlow()
+
+    private val _nodeGroups = MutableStateFlow<List<NodeGroup>>(emptyList())
+    val nodeGroups: StateFlow<List<NodeGroup>> = _nodeGroups.asStateFlow()
 
     private val _selectedIndex = MutableStateFlow(-1)
     val selectedIndex: StateFlow<Int> = _selectedIndex.asStateFlow()
@@ -93,6 +99,7 @@ class NodeRepository(private val context: Context) {
         val pool = prefs.getInt(KEY_POOL, 16)
         _poolSize.value = pool
         com.mirage.android.core.NodeStore.setPoolSize(context, pool)
+        _nodeGroups.value = NodeGroupStore.getGroups(context)
         if (hadLeakedNode) {
             saveNodes(finalNodes)
         }
@@ -173,10 +180,48 @@ class NodeRepository(private val context: Context) {
     fun updateNode(index: Int, node: Node) {
         val current = _nodes.value.toMutableList()
         if (index in current.indices) {
+            val oldDisplay = current[index].displayName
             current[index] = node
             _nodes.value = current
             saveNodes(current)
+            val newDisplay = node.displayName
+            if (oldDisplay != newDisplay) {
+                val rulesChanged = RuleStore.renameNodeReferences(context, oldDisplay, newDisplay)
+                val groupsChanged = NodeGroupStore.renameNodeReferences(context, oldDisplay, newDisplay)
+                if (groupsChanged) {
+                    _nodeGroups.value = NodeGroupStore.getGroups(context)
+                }
+                if (rulesChanged) {
+                    RuleRepository.getInstance(context).reload()
+                }
+                if (rulesChanged || groupsChanged) {
+                    CoreController.setRules(RuleStore.toJson(context))
+                }
+            }
         }
+    }
+
+    /** 新增或更新地区自动优选组，联动规则重命名并立即同步至内核。 */
+    fun saveNodeGroup(group: NodeGroup): Boolean {
+        if (group.name.trim().isEmpty()) return false
+        val oldName = NodeGroupStore.upsertGroup(context, group)
+        _nodeGroups.value = NodeGroupStore.getGroups(context)
+        if (!oldName.isNullOrBlank()) {
+            if (RuleStore.renameGroupReferences(context, oldName, group.name.trim())) {
+                RuleRepository.getInstance(context).reload()
+            }
+        }
+        return CoreController.setRules(RuleStore.toJson(context))
+    }
+
+    /** 删除地区自动优选组并同步至内核（引用该组的规则将平滑回落至默认节点）。 */
+    fun removeNodeGroup(id: String): Boolean {
+        val removed = NodeGroupStore.removeGroup(context, id)
+        if (removed) {
+            _nodeGroups.value = NodeGroupStore.getGroups(context)
+            CoreController.setRules(RuleStore.toJson(context))
+        }
+        return removed
     }
 
     fun removeNode(index: Int) {
