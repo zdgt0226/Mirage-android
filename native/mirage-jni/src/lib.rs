@@ -657,11 +657,35 @@ fn spawn_failover_watchdog() {
             }
             consecutive_failures = 0;
 
-            let nodes = failover::node_list();
             let current = CURRENT_NODE_URI
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+
+            // 用户已关闭「自动优选」(`mode == "stay"`)：禁止测速与切换到其他节点，
+            // 仅按退避节奏请求外壳原地重连当前选定节点。
+            if !policy.allows_node_switch() {
+                dynamic_backoff_sec = failover::escalate_backoff(dynamic_backoff_sec);
+                tracing::warn!(
+                    "[failover] 自动优选已关闭 (mode={}), 保持当前节点并请求外壳原地重连 (退避 {dynamic_backoff_sec}s)",
+                    policy.mode
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    policy.restart_delay_ms as u64,
+                ))
+                .await;
+                if !watchdog_session_is_current(my_gen, &stack) || !failover::policy().enabled {
+                    tracing::debug!("[failover] 会话过时或策略已停用, 取消原地重连 (gen={my_gen})");
+                    continue;
+                }
+                failover::emit_event(
+                    failover::EVENT_RESTART_REQUESTED,
+                    current.as_deref().unwrap_or(""),
+                );
+                continue;
+            }
+
+            let nodes = failover::node_list();
 
             // 候选: 清单里除当前节点以外的节点。只有一个节点时无从切换,
             // 只能请外壳重启 —— 与外壳原实现「仅一个节点, 重启连接」同义。
@@ -685,6 +709,9 @@ fn spawn_failover_watchdog() {
                     tracing::debug!("[failover] 会话已过时 (gen/stack 不匹配), 退出 (gen={my_gen})");
                     return;
                 }
+                if !failover::policy().enabled {
+                    continue;
+                }
                 failover::emit_event(
                     failover::EVENT_RESTART_REQUESTED,
                     current.as_deref().unwrap_or(""),
@@ -693,7 +720,7 @@ fn spawn_failover_watchdog() {
             }
 
             // 选路: best = 并发测速取最低 RTT; 其余 = 按清单顺序取第一个候选。
-            let chosen = if policy.mode == "best" {
+            let chosen = if policy.mode == failover::MODE_BEST {
                 match pick_best_node(&handle_for_task, &candidates).await {
                     Some(u) => u,
                     None => {
@@ -710,6 +737,9 @@ fn spawn_failover_watchdog() {
                             tracing::debug!("[failover] 会话已过时 (gen/stack 不匹配), 退出 (gen={my_gen})");
                             return;
                         }
+                        if !failover::policy().enabled {
+                            continue;
+                        }
                         failover::emit_event(
                             failover::EVENT_RESTART_REQUESTED,
                             current.as_deref().unwrap_or(""),
@@ -722,11 +752,22 @@ fn spawn_failover_watchdog() {
             };
 
             // [JNI-03] 测速可能耗时数秒 (多候选 × 3s 超时), 期间可能已 stop/重启/
-            // 新看门狗接手: 热切换与事件下发前复查代次与会话栈, 绝不把旧会话
-            // 的决策应用到新会话。
+            // 新看门狗接手, 或用户中途关闭了「自动优选」: 热切换与事件下发前复查代次、
+            // 会话栈与最新策略, 绝不把过时决策应用到当前会话。
             if !watchdog_session_is_current(my_gen, &stack) {
                 tracing::debug!("[failover] 会话已过时 (gen/stack 不匹配), 退出 (gen={my_gen})");
                 return;
+            }
+            let latest_policy = failover::policy();
+            if !latest_policy.allows_node_switch() {
+                tracing::info!(
+                    "[failover] 测速期间自动优选已关闭 (enabled={}, mode={}), 放弃热切至 {}",
+                    latest_policy.enabled,
+                    latest_policy.mode,
+                    redact_uri(&chosen)
+                );
+                dynamic_backoff_sec = 0;
+                continue;
             }
 
             // 热切换: 与 setNode 同路径, 不需要新的 TUN fd。
@@ -1099,7 +1140,10 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_setPoolSize(
     })
 }
 
-/// `boolean clearDnsCache()` — 清空并重置 Fake-IP 映射和直连 DNS 缓存。
+/// `boolean clearDnsCache()` — 清空直连 DNS 缓存 (切网/网络变更场景)。
+/// 运行时**绝不**清空正在使用的 Fake-IP 映射表或重置发号器 (那会使既有隧道
+/// 连接的 fake-IP 反查失败、流量黑洞); 完整重置仅限 VPN 停止路径
+/// (`MirageNative.stop` → `reset_dns_and_fake_ip`)。
 #[no_mangle]
 pub extern "system" fn Java_com_mirage_android_core_MirageNative_clearDnsCache(
     _env: JNIEnv,
@@ -1108,7 +1152,10 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_clearDnsCache(
     jni_boundary!(0, {
         let guard = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = guard.as_ref() {
-            state.stack.engine().reset_dns_and_fake_ip();
+            state.stack.engine().clear_direct_dns_cache();
+        } else {
+            // 未运行时: 仅清静态直连 DNS 缓存, 无 Fake-IP 表可清。
+            mirage_core::tun::dns::clear_direct_cache();
         }
         1
     })

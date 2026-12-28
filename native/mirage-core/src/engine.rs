@@ -30,6 +30,12 @@ pub const TUN_ADDR_V4: &str = "198.18.0.1";
 pub const TUN_DNS_V4: &str = "198.19.0.53";
 /// TUN 对端地址 (点对点网关, smoltcp 默认路由下一跳)。
 pub const TUN_PEER_V4: &str = "198.18.0.2";
+/// TUN 接口 IPv6 地址 (点对点, /128)。**必须**与 Android `CoreService.kt` 中
+/// `builder.addAddress("fdfe:dcba:9876::1", 128)` (ipv6Enabled 时) 添加的地址一致,
+/// 否则 smoltcp 的 IPv6 应答会被内核以非本地地址拒收 (IPv6 TCP 黑洞)。
+pub const TUN_ADDR_V6: &str = "fdfe:dcba:9876::1";
+/// TUN 对端 IPv6 地址 (点对点网关, smoltcp 默认 IPv6 路由下一跳)。
+pub const TUN_PEER_V6: &str = "fdfe:dcba:9876::2";
 
 /// 单节点连接信息 (App 从 mirage:// URI 或手工表单解析而来)。
 #[derive(Debug, Clone)]
@@ -405,12 +411,26 @@ impl Engine {
         self.outbounds.set_pool_size(new_size);
     }
 
-    /// 重置 Fake-IP 映射、直连 DNS 缓存与会话度量状态 (VPN 启动/重连时清理历史残留)
+    /// 重置 Fake-IP 映射、直连 DNS 缓存与会话度量状态 (VPN 停止/重连时清理历史残留)。
+    /// 仅限 VPN 停止路径 (`MirageNative.stop`) 使用; 运行中切网清缓存请用
+    /// [`Self::clear_direct_dns_cache`]。
     pub fn reset_dns_and_fake_ip(&self) {
         self.fake_ip.clear();
         crate::tun::dns::clear_direct_cache();
         crate::monitor::reset_session();
         tracing::info!("[Engine] Fake-IP 映射、直连 DNS 缓存与会话度量已重置");
+    }
+
+    /// 仅清空直连 DNS 缓存 (Wi-Fi 切网/网络变更场景), **不得**清空运行期
+    /// Fake-IP 映射表与发号器, 也不重置会话度量:
+    /// - 清空 fake-IP 会使既有隧道连接的 fake-IP 反查失败, 流量被黑洞;
+    /// - 重置发号器会使新发 fake-IP 与在连映射冲突。
+    ///
+    /// 完整重置 (含 fake-IP 与会话度量) 仅限 VPN 停止路径
+    /// (`MirageNative.stop` → [`Self::reset_dns_and_fake_ip`])。
+    pub fn clear_direct_dns_cache(&self) {
+        crate::tun::dns::clear_direct_cache();
+        tracing::info!("[Engine] 直连 DNS 缓存已清空 (Fake-IP 映射与会话度量保持不动)");
     }
 
     /// 移动端网络环境改变或唤醒时，主动冲刷所有出站节点中的空闲预热连接，
@@ -1027,6 +1047,78 @@ mod probe_tests {
             survived,
             "new_for_probe 不得重置 monitor 会话 (连续 5 次尝试隧道活跃时间戳均被清零)"
         );
+    }
+}
+
+/// 切网清缓存纯净性: `clear_direct_dns_cache()` 只清直连 DNS 缓存,
+/// 绝不动运行期 Fake-IP 映射表与发号器。
+#[cfg(test)]
+mod clear_dns_cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn clear_direct_dns_cache_keeps_fake_ip_mappings_and_allocator() {
+        // 仅使用 RFC 5737 保留地址 (TEST-NET-3), 不涉及任何真实端点。
+        let node = NodeInfo {
+            tag: "clear-cache-test".to_string(),
+            server: "203.0.113.1".to_string(),
+            server_port: 443,
+            password: "test".to_string(),
+            sni: "example.test".to_string(),
+            pool_size: 2,
+            pfs: false,
+            udp_mux: None,
+        };
+        let engine = Engine::build_for_swap(&node).expect("引擎构建应成功");
+
+        // 预写一条直连 DNS 缓存 (全局缓存可能被并发测试清空, 消失则重写重试)。
+        let domain = "clear-dns-cache.example.test";
+        let cached = std::net::Ipv4Addr::new(203, 0, 113, 2);
+        let mut present = false;
+        for _ in 0..10 {
+            crate::tun::dns::insert_direct_cache(domain.to_string(), cached, true);
+            if crate::tun::dns::direct_dns_lookup(domain).is_some() {
+                present = true;
+                break;
+            }
+        }
+        assert!(present, "直连 DNS 缓存条目写入失败");
+
+        // 分配两个 fake-IP, 记录发号器进度。
+        let ip1 = engine
+            .fake_ip_allocate("a.example.test")
+            .expect("fake-IP 分配不应失败");
+        let ip2 = engine
+            .fake_ip_allocate("b.example.test")
+            .expect("fake-IP 分配不应失败");
+        assert_ne!(ip1, ip2);
+
+        engine.clear_direct_dns_cache();
+
+        // 1. 直连 DNS 缓存已清空
+        assert!(
+            crate::tun::dns::direct_dns_lookup(domain).is_none(),
+            "clear_direct_dns_cache 必须清空直连 DNS 缓存"
+        );
+
+        // 2. Fake-IP 映射完好且反查一致
+        assert_eq!(
+            engine.fake_ip_reverse(&IpAddr::V4(ip1)).as_deref(),
+            Some("a.example.test"),
+            "切网清缓存不得清空 Fake-IP 正向映射"
+        );
+        assert_eq!(
+            engine.fake_ip_reverse(&IpAddr::V4(ip2)).as_deref(),
+            Some("b.example.test"),
+            "切网清缓存不得清空 Fake-IP 正向映射"
+        );
+
+        // 3. 发号器未被重置: 新域名继续按当前进度发号, 不回退到起始槽位。
+        let ip3 = engine
+            .fake_ip_allocate("c.example.test")
+            .expect("fake-IP 分配不应失败");
+        assert_ne!(ip3, ip1, "发号器被重置会重发已占用的 fake-IP");
+        assert_ne!(ip3, ip2, "发号器被重置会重发已占用的 fake-IP");
     }
 }
 

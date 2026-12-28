@@ -33,7 +33,7 @@
     <string name="core_mgr_active">Active core:</string>
     <string name="core_mgr_downloading">Downloading core…</string>
     <string name="core_mgr_source">Core update source</string>
-    <string name="core_mgr_source_mirror">China mirror (ghfast.top) ▾</string>
+    <string name="core_mgr_source_mirror">China mirror 1 (gh-proxy.com) ▾</string>
     <string name="core_mgr_check_github">Check GitHub releases</string>
     <string name="core_mgr_import_local">Import local (.so)</string>
     <string name="core_mgr_restore_builtin">Restore bundled default</string>
@@ -346,7 +346,7 @@
     <string name="done">Done</string>
     <string name="core_source_title">Core update source</string>
     <string name="core_source_name_hint">Source name (e.g. my private source)</string>
-    <string name="core_source_prefix_hint">Download prefix (optional, e.g. https://ghfast.top/)</string>
+    <string name="core_source_prefix_hint">Download prefix (optional, e.g. https://gh-proxy.com/)</string>
     <string name="core_source_add_title">Add a custom core source</string>
     <string name="core_querying_github">Querying GitHub releases…</string>
     <string name="core_no_compatible">No online core is compatible with this ABI (%1$s)</string>

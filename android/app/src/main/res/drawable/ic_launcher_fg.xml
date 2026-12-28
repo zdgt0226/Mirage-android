@@ -1,7 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#FFFFFF"
-        android:pathData="M54,30 L70,78 L64,78 L60,66 L48,66 L44,78 L38,78 Z M51,60 L57,60 L54,50 Z"/>
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!--
+        Mirage 方案 A：折射跃迁 M (Refracted Prism-M Arrow)
+        - 左侧折翼 + 右上 45° 穿透箭头构成极简几何 M，右翼顺势化作向上穿透的代理箭头；
+        - 右下冰蓝半透明立柱与主箭头间形成折射断层，呼应 Mirage（海市蜃楼）光影隐匿寓意；
+        - 全部图形严格约束在 x[29.5..78.5], y[32.2..76.0]（Android Adaptive Icon 66dp 安全圆内）。
+    -->
+
+    <!-- 1. 左侧主折翼（纯净冷白，中心轻微延伸 1dp 嵌入右翼之下消除任意 DPI 抗锯齿接缝） -->
+    <path
+        android:fillColor="#EBF7FF"
+        android:pathData="M29.5,73 L29.5,38.2 C29.5,35.1 33.2,33.4 35.6,35.4 L54.8,51.9 L54.8,62.4 L54.0,63.2 L38.5,50.0 L38.5,73 C38.5,74.7 37.2,76 35.5,76 L32.5,76 C30.8,76 29.5,74.7 29.5,73 Z" />
+
+    <!-- 2. 右下折射倒影柱（半透明冰蓝，构成 M 右下立柱与海市蜃楼折射层） -->
+    <path
+        android:fillColor="#B87CE2FF"
+        android:pathData="M69.5,61.0 L78.5,53.0 L78.5,73 C78.5,74.7 77.2,76 75.5,76 L72.5,76 C70.8,76 69.5,74.7 69.5,73 Z" />
+
+    <!-- 3. 右上代理跃迁箭头（纯白高光，自中心折谷 45° 射向右上，一眼识别代理/隧道穿透） -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M53.6,51.6 L65.8,39.8 L60.2,39.8 C58.6,39.8 57.3,38.5 57.3,36.9 L57.3,35.1 C57.3,33.5 58.6,32.2 60.2,32.2 L75.6,32.2 C77.2,32.2 78.5,33.5 78.5,35.1 L78.5,47.8 C78.5,49.4 77.2,50.7 75.6,50.7 L73.4,50.7 C71.8,50.7 70.5,49.4 70.5,47.8 L70.5,45.8 L54.0,63.2 L53.6,62.8 Z" />
 </vector>

@@ -17,6 +17,13 @@ pub const EVENT_SWITCHED: i32 = 0;
 /// 事件类型：内核判定需要重启隧道，请外壳执行（内核无法自建 TUN fd）。
 pub const EVENT_RESTART_REQUESTED: i32 = 1;
 
+/// 切换模式：全量测速取最低延迟候选节点。
+pub const MODE_BEST: &str = "best";
+/// 切换模式：按清单顺序轮转下一个候选节点。
+pub const MODE_NEXT: &str = "next";
+/// 切换模式：锁定当前节点（禁止自动优选或切换到其他节点，仅在异常时原地重连当前节点）。
+pub const MODE_STAY: &str = "stay";
+
 /// 事件回调：`(kind, node_uri)`。平台包装层在 `start()` 时注册。
 pub type FailoverEventFn = Box<dyn Fn(i32, &str) + Send + Sync>;
 
@@ -72,6 +79,16 @@ impl Default for FailoverPolicy {
             restart_delay_ms: default_restart_delay(),
             enabled: false,
         }
+    }
+}
+
+impl FailoverPolicy {
+    /// 当前策略是否允许看门狗自动优选并切换到其他节点。
+    ///
+    /// - `enabled == false`：看门狗整体关闭，不切换也不重启；
+    /// - `mode == "stay"`：用户已关闭「自动优选」，仅原地重连当前节点，绝不测速或切走节点。
+    pub fn allows_node_switch(&self) -> bool {
+        self.enabled && self.mode != MODE_STAY
     }
 }
 
@@ -255,5 +272,31 @@ mod tests {
         assert_eq!(network_state(), (1234, true));
         on_network_changed(0, false);
         assert_eq!(network_state(), (0, false));
+    }
+
+    #[test]
+    fn stay_mode_forbids_node_switch_while_keeping_reconnect_enabled() {
+        let _g = guard();
+        assert!(set_policy(r#"{"mode":"stay","enabled":true}"#));
+        let p = policy();
+        assert!(p.enabled);
+        assert_eq!(p.mode, MODE_STAY);
+        assert!(
+            !p.allows_node_switch(),
+            "mode=stay 时必须禁止自动优选或切换到其他节点"
+        );
+    }
+
+    #[test]
+    fn best_and_next_modes_allow_switch_only_when_enabled() {
+        let _g = guard();
+        assert!(set_policy(r#"{"mode":"best","enabled":true}"#));
+        assert!(policy().allows_node_switch());
+
+        assert!(set_policy(r#"{"mode":"next","enabled":true}"#));
+        assert!(policy().allows_node_switch());
+
+        assert!(set_policy(r#"{"mode":"best","enabled":false}"#));
+        assert!(!policy().allows_node_switch());
     }
 }

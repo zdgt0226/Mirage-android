@@ -6,15 +6,21 @@ import android.util.Log
 import com.mirage.android.data.model.CoreInfo
 import com.mirage.android.data.model.OnlineReleaseInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.Proxy
+import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -306,9 +312,13 @@ class CoreManager private constructor(private val context: Context) {
     }
 
     fun getActiveSource(): CoreSource {
-        val activeId = prefs.getString(KEY_ACTIVE_SOURCE_ID, "ghfast")
+        val activeId = prefs.getString(KEY_ACTIVE_SOURCE_ID, DEFAULT_SOURCE_ID)
         val sources = getSources()
-        return sources.firstOrNull { it.id == activeId } ?: sources.first()
+        val resolved = resolveActiveSource(activeId, sources)
+        if (activeId != resolved.id) {
+            prefs.edit().putString(KEY_ACTIVE_SOURCE_ID, resolved.id).apply()
+        }
+        return resolved
     }
 
     fun setActiveSource(sourceId: String) {
@@ -336,7 +346,7 @@ class CoreManager private constructor(private val context: Context) {
     }
 
     /**
-     * 查询 GitHub Releases 获取最新的 Mirage-rs 内核发布列表 (支持多源容灾降级)
+     * 查询 GitHub Releases 获取最新的 Mirage-rs 内核发布列表 (支持内部隧道代理 + 多源容灾降级)
      */
     suspend fun fetchOnlineReleases(): Result<List<OnlineReleaseInfo>> = withContext(Dispatchers.IO) {
         val activeSource = getActiveSource()
@@ -348,95 +358,110 @@ class CoreManager private constructor(private val context: Context) {
             }
         }
 
+        val proxyBridge = TunnelHttpProxyBridge.startIfAvailable()
+        val passes: List<Proxy?> = if (proxyBridge != null) listOf(proxyBridge.proxy, null) else listOf(null)
         var lastException: Throwable? = null
-        for (targetUrl in sourcesToTry) {
-            if (!targetUrl.startsWith("https://")) {
-                Log.w("Mirage", "[loader] 拒绝非 HTTPS 更新源: $targetUrl")
-                continue
-            }
-            val res = runCatching {
-                val url = java.net.URL(targetUrl)
-                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    setRequestProperty("User-Agent", "Mirage-Android-Client")
-                    setRequestProperty("Accept", "application/vnd.github.v3+json")
-                }
+        try {
+            for (proxy in passes) {
+                for (targetUrl in sourcesToTry) {
+                    if (!targetUrl.startsWith("https://", ignoreCase = true)) {
+                        Log.w("Mirage", "[loader] 拒绝非 HTTPS 更新源: $targetUrl")
+                        continue
+                    }
+                    val res = runCatching {
+                        val bodyText = fetchTextWithRedirects(
+                            urlStr = targetUrl,
+                            proxy = proxy,
+                            acceptHeader = "application/vnd.github.v3+json",
+                            maxChars = 4 * 1024 * 1024,
+                        )
+                        val releasesJson = JSONArray(bodyText)
+                        val list = mutableListOf<OnlineReleaseInfo>()
+                        val supportedAbis = ElfChecker.supportedProcessAbis().ifEmpty { Build.SUPPORTED_ABIS.toList() }
 
-                if (conn.responseCode !in 200..299) {
-                    throw java.io.IOException("HTTP 响应错误: ${conn.responseCode} ${conn.responseMessage}")
-                }
+                        for (i in 0 until releasesJson.length()) {
+                            val rel = releasesJson.getJSONObject(i)
+                            val tagName = rel.optString("tag_name", "")
+                            val releaseName = rel.optString("name", tagName)
+                            val body = rel.optString("body", "")
+                            val publishedAt = rel.optString("published_at", "")
+                            val assets = rel.optJSONArray("assets") ?: continue
 
-                val bodyText = conn.inputStream.bufferedReader().use { it.readText() }
-                val releasesJson = JSONArray(bodyText)
-                val list = mutableListOf<OnlineReleaseInfo>()
-                val supportedAbis = ElfChecker.supportedProcessAbis().ifEmpty { Build.SUPPORTED_ABIS.toList() }
+                            var matchedAsset: JSONObject? = null
+                            var matchedAbi = "arm64-v8a"
+                            var sha256SumsUrl: String? = null
 
-                for (i in 0 until releasesJson.length()) {
-                    val rel = releasesJson.getJSONObject(i)
-                    val tagName = rel.optString("tag_name", "")
-                    val releaseName = rel.optString("name", tagName)
-                    val body = rel.optString("body", "")
-                    val publishedAt = rel.optString("published_at", "")
-                    val assets = rel.optJSONArray("assets") ?: continue
+                            for (j in 0 until assets.length()) {
+                                val a = assets.getJSONObject(j)
+                                if (a.optString("name", "").equals("SHA256SUMS", ignoreCase = true)) {
+                                    sha256SumsUrl = a.optString("browser_download_url", "").takeIf {
+                                        it.startsWith("https://", ignoreCase = true)
+                                    }
+                                    break
+                                }
+                            }
 
-                    var matchedAsset: JSONObject? = null
-                    var matchedAbi = "arm64-v8a"
+                            for (abi in supportedAbis) {
+                                val keyword = when (abi) {
+                                    "arm64-v8a" -> listOf("arm64", "aarch64")
+                                    "armeabi-v7a" -> listOf("armv7", "arm32", "armeabi")
+                                    "x86_64" -> listOf("x86_64", "amd64")
+                                    "x86" -> listOf("i386", "i686", "x86")
+                                    else -> listOf(abi)
+                                }
+                                for (j in 0 until assets.length()) {
+                                    val asset = assets.getJSONObject(j)
+                                    val aName = asset.optString("name", "")
+                                    if (!aName.endsWith(".so")) continue
+                                    if (keyword.any { aName.contains(it, ignoreCase = true) } || aName == "libmirage_jni.so") {
+                                        matchedAsset = asset
+                                        matchedAbi = abi
+                                        break
+                                    }
+                                }
+                                if (matchedAsset != null) break
+                            }
 
-                    for (abi in supportedAbis) {
-                        val keyword = when (abi) {
-                            "arm64-v8a" -> listOf("arm64", "aarch64")
-                            "armeabi-v7a" -> listOf("armv7", "arm32", "armeabi")
-                            "x86_64" -> listOf("x86_64", "amd64")
-                            "x86" -> listOf("i386", "i686", "x86")
-                            else -> listOf(abi)
-                        }
-                        for (j in 0 until assets.length()) {
-                            val asset = assets.getJSONObject(j)
-                            val aName = asset.optString("name", "")
-                            if (!aName.endsWith(".so")) continue
-                            if (keyword.any { aName.contains(it, ignoreCase = true) } || aName == "libmirage_jni.so") {
-                                matchedAsset = asset
-                                matchedAbi = abi
-                                break
+                            if (matchedAsset != null) {
+                                val rawDigest = matchedAsset.optString("digest", "")
+                                val sha256 = when {
+                                    rawDigest.startsWith("sha256:", ignoreCase = true) -> rawDigest.substringAfter(":").trim()
+                                    rawDigest.isNotBlank() -> rawDigest.trim()
+                                    else -> null
+                                }
+
+                                list.add(
+                                    OnlineReleaseInfo(
+                                        tagName = tagName,
+                                        name = releaseName,
+                                        body = body,
+                                        publishedAt = publishedAt.take(10),
+                                        assetName = matchedAsset.getString("name"),
+                                        downloadUrl = matchedAsset.getString("browser_download_url"),
+                                        sizeBytes = matchedAsset.optLong("size", 0L),
+                                        targetAbi = matchedAbi,
+                                        expectedSha256 = sha256,
+                                        sha256SumsUrl = sha256SumsUrl,
+                                    )
+                                )
                             }
                         }
-                        if (matchedAsset != null) break
+                        list
                     }
 
-                    if (matchedAsset != null) {
-                        val rawDigest = matchedAsset.optString("digest", "")
-                        val sha256 = when {
-                            rawDigest.startsWith("sha256:", ignoreCase = true) -> rawDigest.substringAfter(":").trim()
-                            rawDigest.isNotBlank() -> rawDigest.trim()
-                            else -> null
-                        }
-
-                        list.add(
-                            OnlineReleaseInfo(
-                                tagName = tagName,
-                                name = releaseName,
-                                body = body,
-                                publishedAt = publishedAt.take(10),
-                                assetName = matchedAsset.getString("name"),
-                                downloadUrl = matchedAsset.getString("browser_download_url"),
-                                sizeBytes = matchedAsset.optLong("size", 0L),
-                                targetAbi = matchedAbi,
-                                expectedSha256 = sha256
-                            )
+                    if (res.isSuccess) {
+                        return@withContext res
+                    } else {
+                        lastException = res.exceptionOrNull()
+                        Log.w(
+                            "Mirage",
+                            "[loader] 源 $targetUrl (viaTunnel=${proxy != null}) 请求失败: ${lastException?.message}, 自动尝试下一个通道/更新源"
                         )
                     }
                 }
-                list
             }
-
-            if (res.isSuccess) {
-                return@withContext res
-            } else {
-                lastException = res.exceptionOrNull()
-                Log.w("Mirage", "[loader] 源 $targetUrl 请求失败: ${lastException?.message}, 自动尝试下一个更新源")
-            }
+        } finally {
+            runCatching { proxyBridge?.close() }
         }
         Result.failure(lastException ?: java.io.IOException("所有内核更新源均无法连接"))
     }
@@ -466,136 +491,261 @@ class CoreManager private constructor(private val context: Context) {
     }
 
     /**
-     * 下载指定的 Release 资产并导入为活跃内核 (多镜像源自动容灾 + SHA-256 密码学强校验)
+     * 下载指定的 Release 资产并导入为活跃内核 (内部隧道代理 + 多镜像源自动容灾 + SHA-256 密码学强校验)
      */
     suspend fun downloadAndImportRelease(
         release: OnlineReleaseInfo,
-        onProgress: (Int) -> Unit
+        onStatus: (String) -> Unit = {},
+        onProgress: (Int) -> Unit,
     ): Result<CoreInfo> = withContext(Dispatchers.IO) {
-        // [ANDROID-05] fail-closed: 在线 Release 必须提供有效 SHA-256 摘要, 否则拒绝安装。
-        // 手动本地导入 (importCore, expectedSha256 = null) 不受此限制。
-        val expectedSha256 = release.expectedSha256?.trim()
-        if (expectedSha256.isNullOrBlank() || !expectedSha256.matches(Regex("^[0-9a-fA-F]{64}$"))) {
-            Log.e("Mirage", "[loader] Release ${release.tagName} 缺少有效 SHA-256 摘要, 拒绝在线安装")
-            return@withContext Result.failure(
-                SecurityException("Release 缺少有效 SHA-256 校验摘要，出于安全原因拒绝在线安装")
-            )
-        }
-
-        // 1. 预先查重: 仅按 expectedSha256 匹配并复算磁盘文件实际哈希
-        val existing = findVerifiedLocalCoreForRelease(release)
-        if (existing != null) {
-            Log.i("Mirage", "[loader] 本地已存在匹配该 Release 的内核 (${release.tagName}) 且磁盘校验通过, 避免重复下载")
-            return@withContext Result.success(existing)
-        }
-
-        // 2. 构造多镜像源下载候选列表 (对齐 GeoManager 机制)
+        val ctx = currentCoroutineContext()
         val activeSource = getActiveSource()
-        val candidateUrls = mutableListOf<String>()
-        if (!activeSource.downloadPrefix.isNullOrBlank()) {
-            candidateUrls.add(activeSource.downloadPrefix + release.downloadUrl)
+        val allSources = getSources()
+        val proxyBridge = TunnelHttpProxyBridge.startIfAvailable()
+        if (proxyBridge != null) {
+            Log.i("Mirage", "[loader] 检测到 Mirage 内部隧道已就绪，内核下载将支持经加密隧道传输")
         }
-        // 自动加入备用高速镜像候选
-        candidateUrls.add("https://ghfast.top/" + release.downloadUrl)
-        candidateUrls.add("https://gh.ddlc.top/" + release.downloadUrl)
-        // 官方直链兜底
-        candidateUrls.add(release.downloadUrl)
 
-        val uniqueCandidates = candidateUrls.distinct()
-        var lastError: Throwable? = null
-
-        for (candidateUrl in uniqueCandidates) {
-            val tempFile = File(coresDir, "download_${System.currentTimeMillis()}.so")
-            try {
-                Log.i("Mirage", "[loader] 正在尝试内核下载源: $candidateUrl")
-                var currentUrl = candidateUrl
-                if (!currentUrl.startsWith("https://")) {
-                    throw java.io.IOException("拒绝非 HTTPS 下载地址: $currentUrl")
-                }
-                var finalConn: java.net.HttpURLConnection? = null
-                var redirectCount = 0
-
-                while (redirectCount < 6) {
-                    val url = java.net.URL(currentUrl)
-                    val c = (url.openConnection() as java.net.HttpURLConnection).apply {
-                        instanceFollowRedirects = false
-                        connectTimeout = 12000
-                        readTimeout = 30000
-                        setRequestProperty("User-Agent", "Mirage-Android-Client")
-                    }
-                    val code = c.responseCode
-                    if (code in listOf(301, 302, 303, 307, 308)) {
-                        val location = c.getHeaderField("Location")
-                        c.disconnect()
-                        if (!location.isNullOrBlank()) {
-                            if (!location.startsWith("https://")) {
-                                throw java.io.IOException("拒绝非 HTTPS 重定向: $location")
-                            }
-                            currentUrl = location
-                            redirectCount++
-                            continue
-                        }
-                        throw java.io.IOException("重定向响应缺少 Location 头 (HTTP $code)")
-                    }
-                    finalConn = c
-                    break
-                }
-
-                val conn = finalConn ?: throw java.io.IOException("重定向次数过多")
-                if (conn.responseCode !in 200..299) {
-                    throw java.io.IOException("HTTP 状态码异常: ${conn.responseCode}")
-                }
-
-                val totalBytes = conn.contentLengthLong.takeIf { it > 0 } ?: release.sizeBytes
-                var downloadedBytes = 0L
-
-                conn.inputStream.use { input ->
-                    tempFile.outputStream().use { output ->
-                        val buffer = ByteArray(16384)
-                        var bytesRead: Int
-                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                            output.write(buffer, 0, bytesRead)
-                            downloadedBytes += bytesRead
-                            if (totalBytes > 0) {
-                                val percent = ((downloadedBytes * 100) / totalBytes).toInt().coerceIn(0, 100)
-                                onProgress(percent)
-                            }
-                        }
+        try {
+            // [ANDROID-05] fail-closed: 在线 Release 必须提供有效 SHA-256 摘要, 否则拒绝安装。
+            // 若 API 资产未返回 digest 字段且存在 SHA256SUMS 资产，尝试解析匹配文件名的 64 位摘要。
+            var expectedSha256 = release.expectedSha256?.trim()?.takeIf { SHA256_REGEX.matches(it) }
+            if (expectedSha256 == null && !release.sha256SumsUrl.isNullOrBlank()) {
+                val sumPlans = buildDownloadPlans(
+                    activeSource = activeSource,
+                    allSources = allSources,
+                    rawDownloadUrl = release.sha256SumsUrl,
+                    hasTunnel = proxyBridge != null,
+                )
+                for (plan in sumPlans) {
+                    if (!ctx.isActive) return@withContext Result.failure(java.io.IOException("已取消下载"))
+                    val proxy = if (plan.viaTunnel) proxyBridge?.proxy else null
+                    val text = runCatching {
+                        fetchTextWithRedirects(plan.url, proxy, acceptHeader = "text/plain", maxChars = 64 * 1024)
+                    }.getOrNull()
+                    val parsed = text?.let { parseSha256Sums(it, release.assetName) }
+                    if (parsed != null) {
+                        expectedSha256 = parsed
+                        Log.i("Mirage", "[loader] 从 SHA256SUMS 解析到 ${release.assetName} 摘要: ${parsed.take(12)}...")
+                        break
                     }
                 }
-
-                if (tempFile.exists() && tempFile.length() > 50 * 1024) {
-                    // 3. 导入并严格校验 SHA-256 密码学哈希 (防止镜像源遭劫持篡改)
-                    val importRes = tempFile.inputStream().use { input ->
-                        importCore(
-                            inputStream = input,
-                            displayName = "Mirage-rs ${release.tagName}",
-                            expectedSha256 = expectedSha256
-                        )
-                    }
-                    tempFile.delete()
-
-                    if (importRes.isSuccess) {
-                        Log.i("Mirage", "[loader] 成功通过镜像源完成内核更新与校验导入: $candidateUrl")
-                        return@withContext importRes
-                    } else {
-                        val err = importRes.exceptionOrNull()
-                        Log.w("Mirage", "[loader] 内核哈希/导入校验失败: ${err?.message}")
-                        lastError = err
-                    }
-                } else {
-                    throw java.io.IOException("下载文件不完整 (大小过小)")
-                }
-            } catch (e: Exception) {
-                Log.w("Mirage", "[loader] 镜像源 $candidateUrl 下载失败: ${e.message}, 自动尝试下一个镜像")
-                lastError = e
-            } finally {
-                if (tempFile.exists()) tempFile.delete()
             }
-        }
 
-        Result.failure(lastError ?: java.io.IOException("所有镜像下载源均失败"))
+            if (expectedSha256.isNullOrBlank() || !SHA256_REGEX.matches(expectedSha256)) {
+                Log.e("Mirage", "[loader] Release ${release.tagName} 缺少有效 SHA-256 摘要, 拒绝在线安装")
+                return@withContext Result.failure(
+                    SecurityException("Release 缺少有效 SHA-256 校验摘要，出于安全原因拒绝在线安装")
+                )
+            }
+
+            // 1. 预先查重: 仅按 expectedSha256 匹配并复算磁盘文件实际哈希
+            val releaseWithSha = if (release.expectedSha256 == expectedSha256) release else release.copy(expectedSha256 = expectedSha256)
+            val existing = findVerifiedLocalCoreForRelease(releaseWithSha)
+            if (existing != null) {
+                Log.i("Mirage", "[loader] 本地已存在匹配该 Release 的内核 (${release.tagName}) 且磁盘校验通过, 避免重复下载")
+                return@withContext Result.success(existing)
+            }
+
+            // 2. 构造多通道下载计划（尊重用户选定的官方源 / 镜像源，并在 VPN 运行时启用内部隧道代理）
+            val plans = buildDownloadPlans(
+                activeSource = activeSource,
+                allSources = allSources,
+                rawDownloadUrl = release.downloadUrl,
+                hasTunnel = proxyBridge != null,
+            )
+            if (plans.isEmpty()) {
+                return@withContext Result.failure(java.io.IOException("无效的内核下载地址（仅支持 HTTPS）"))
+            }
+
+            val errors = mutableListOf<String>()
+            var lastError: Throwable? = null
+
+            for (plan in plans) {
+                if (!ctx.isActive) {
+                    return@withContext Result.failure(java.io.IOException("已取消内核下载"))
+                }
+                val proxy = if (plan.viaTunnel) proxyBridge?.proxy else null
+                val tempFile = File(coresDir, "download_${System.currentTimeMillis()}.so")
+                var activeConn: HttpURLConnection? = null
+                try {
+                    Log.i("Mirage", "[loader] 正在尝试内核下载源: ${plan.label} (${plan.url}, viaTunnel=${plan.viaTunnel})")
+                    onStatus("${plan.label} · 连接中…")
+                    onProgress(0)
+
+                    val conn = openHttpsWithRedirects(
+                        urlStr = plan.url,
+                        proxy = proxy,
+                        connectTimeoutMs = if (plan.viaTunnel) 10_000 else 6_000,
+                        readTimeoutMs = if (plan.viaTunnel) 30_000 else 20_000,
+                        acceptHeader = null,
+                    )
+                    activeConn = conn
+
+                    val totalBytes = conn.contentLengthLong.takeIf { it > 0 } ?: release.sizeBytes
+                    val deadlineMs = System.currentTimeMillis() + if (plan.viaTunnel) 120_000L else 60_000L
+                    var downloadedBytes = 0L
+                    var lastPct = -1
+
+                    conn.inputStream.use { input ->
+                        tempFile.outputStream().use { output ->
+                            val buffer = ByteArray(32 * 1024)
+                            var bytesRead: Int
+                            while (input.read(buffer).also { bytesRead = it } != -1) {
+                                if (!ctx.isActive) {
+                                    throw java.io.IOException("已取消内核下载")
+                                }
+                                if (System.currentTimeMillis() > deadlineMs) {
+                                    throw java.io.IOException("下载超时")
+                                }
+                                output.write(buffer, 0, bytesRead)
+                                downloadedBytes += bytesRead
+                                if (totalBytes > 0) {
+                                    val percent = ((downloadedBytes * 100) / totalBytes).toInt().coerceIn(0, 100)
+                                    if (percent != lastPct) {
+                                        lastPct = percent
+                                        onStatus("${plan.label} · ${formatMb(downloadedBytes)} / ${formatMb(totalBytes)} MB")
+                                        onProgress(percent)
+                                    }
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+
+                    if (tempFile.exists() && tempFile.length() > 50 * 1024) {
+                        onStatus("${plan.label} · 正在校验 SHA-256 与 JNI 符号…")
+                        // 3. 导入并严格校验 SHA-256 密码学哈希 (防止镜像源遭劫持篡改)
+                        val importRes = tempFile.inputStream().use { input ->
+                            importCore(
+                                inputStream = input,
+                                displayName = "Mirage-rs ${release.tagName}",
+                                expectedSha256 = expectedSha256,
+                            )
+                        }
+                        tempFile.delete()
+
+                        if (importRes.isSuccess) {
+                            Log.i("Mirage", "[loader] 成功通过 ${plan.label} 完成内核更新与校验导入")
+                            return@withContext importRes
+                        } else {
+                            val err = importRes.exceptionOrNull()
+                            Log.w("Mirage", "[loader] 内核哈希/导入校验失败 (${plan.label}): ${err?.message}")
+                            errors.add("${plan.label}: ${err?.message ?: "校验失败"}")
+                            lastError = err
+                        }
+                    } else {
+                        throw java.io.IOException("下载文件不完整 (大小过小)")
+                    }
+                } catch (e: Exception) {
+                    if (!ctx.isActive) {
+                        return@withContext Result.failure(java.io.IOException("已取消内核下载"))
+                    }
+                    Log.w("Mirage", "[loader] 通道 ${plan.label} (${plan.url}) 下载失败: ${e.message}, 自动尝试下一个通道")
+                    errors.add("${plan.label}: ${e.message ?: e.javaClass.simpleName}")
+                    lastError = e
+                } finally {
+                    runCatching { activeConn?.disconnect() }
+                    if (tempFile.exists()) tempFile.delete()
+                }
+            }
+
+            val summary = if (errors.isNotEmpty()) {
+                errors.take(3).joinToString("；")
+            } else {
+                lastError?.message ?: "所有下载通道均失败"
+            }
+            Result.failure(java.io.IOException(summary, lastError))
+        } finally {
+            runCatching { proxyBridge?.close() }
+        }
     }
+
+    private fun openHttpsWithRedirects(
+        urlStr: String,
+        proxy: Proxy?,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        acceptHeader: String?,
+    ): HttpURLConnection {
+        var url = URL(urlStr)
+        var redirectCount = 0
+        while (redirectCount < 6) {
+            if (!url.protocol.equals("https", ignoreCase = true)) {
+                throw java.io.IOException("拒绝非 HTTPS 地址: $url")
+            }
+            val conn = (if (proxy != null) url.openConnection(proxy) else url.openConnection()) as HttpURLConnection
+            conn.instanceFollowRedirects = false
+            conn.requestMethod = "GET"
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
+            conn.setRequestProperty("User-Agent", "Mirage-Android-Client")
+            conn.setRequestProperty("Accept-Encoding", "identity")
+            if (!acceptHeader.isNullOrBlank()) {
+                conn.setRequestProperty("Accept", acceptHeader)
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) {
+                    throw java.io.IOException("重定向响应缺少 Location 头 (HTTP $code)")
+                }
+                url = resolveHttpsRedirect(url, location)
+                    ?: throw java.io.IOException("拒绝非 HTTPS 重定向: $location")
+                redirectCount++
+                continue
+            }
+            if (code !in 200..299) {
+                val msg = conn.responseMessage
+                conn.disconnect()
+                throw java.io.IOException("HTTP $code${if (!msg.isNullOrBlank()) " $msg" else ""}")
+            }
+            return conn
+        }
+        throw java.io.IOException("重定向次数过多")
+    }
+
+    private fun fetchTextWithRedirects(
+        urlStr: String,
+        proxy: Proxy?,
+        acceptHeader: String?,
+        maxChars: Int,
+    ): String {
+        val conn = openHttpsWithRedirects(
+            urlStr = urlStr,
+            proxy = proxy,
+            connectTimeoutMs = if (proxy != null) 10_000 else 6_000,
+            readTimeoutMs = 12_000,
+            acceptHeader = acceptHeader,
+        )
+        return try {
+            val sb = StringBuilder()
+            val buf = CharArray(8192)
+            conn.inputStream.bufferedReader().use { reader ->
+                while (sb.length < maxChars) {
+                    val n = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                    if (n <= 0) break
+                    sb.append(buf, 0, n)
+                }
+                if (sb.length >= maxChars && reader.read() != -1) {
+                    throw java.io.IOException("响应体积超过上限 (${maxChars / 1024} KB)")
+                }
+            }
+            sb.toString()
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    private fun formatMb(bytes: Long): String =
+        String.format(Locale.US, "%.1f", bytes / (1024.0 * 1024.0))
+
+    internal data class DownloadAttempt(
+        val url: String,
+        val viaTunnel: Boolean,
+        val label: String,
+    )
 
     companion object {
         private const val PREFS_NAME = "mirage_cores"
@@ -604,31 +754,126 @@ class CoreManager private constructor(private val context: Context) {
         private const val KEY_ACTIVE_SOURCE_ID = "active_source_id"
         private const val KEY_CUSTOM_SOURCES = "custom_sources_json"
 
-        const val DEFAULT_API_URL = "https://api.github.com/repos/zdgt0226/Mirage-rs/releases"
+        private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
+
+        const val DEFAULT_API_URL = "https://api.github.com/repos/zdgt0226/Mirage-rs/releases?per_page=10"
+        const val DEFAULT_SOURCE_ID = "ghproxy_com"
+        const val OFFICIAL_SOURCE_ID = "official"
 
         val BUILTIN_SOURCES = listOf(
             CoreSource(
-                id = "ghfast",
-                name = "国内极速镜像 (ghfast.top)",
+                id = "ghproxy_com",
+                name = "国内加速镜像 1 (gh-proxy.com)",
                 releasesApiUrl = DEFAULT_API_URL,
-                downloadPrefix = "https://ghfast.top/",
+                downloadPrefix = "https://gh-proxy.com/",
                 isBuiltin = true
             ),
             CoreSource(
-                id = "ghddlc",
-                name = "备用镜像源 (gh.ddlc.top)",
+                id = "ghproxy_net",
+                name = "国内加速镜像 2 (ghproxy.net)",
                 releasesApiUrl = DEFAULT_API_URL,
-                downloadPrefix = "https://gh.ddlc.top/",
+                downloadPrefix = "https://ghproxy.net/",
                 isBuiltin = true
             ),
             CoreSource(
-                id = "official",
-                name = "GitHub 官方源 (海外/直连)",
+                id = OFFICIAL_SOURCE_ID,
+                name = "GitHub 官方源 (直连 / 隧道优先)",
                 releasesApiUrl = DEFAULT_API_URL,
                 downloadPrefix = null,
                 isBuiltin = true
             )
         )
+
+        /** 将历史已失效的内置镜像 ID (`ghfast`/`ghddlc`) 平滑迁移至当前可用默认源。 */
+        internal fun resolveActiveSource(savedId: String?, sources: List<CoreSource>): CoreSource {
+            val normalizedId = when (savedId?.trim()) {
+                null, "", "ghfast", "ghddlc" -> DEFAULT_SOURCE_ID
+                else -> savedId.trim()
+            }
+            return sources.firstOrNull { it.id == normalizedId } ?: sources.first()
+        }
+
+        /** 解析绝对或相对重定向地址并强制校验协议为 HTTPS。 */
+        internal fun resolveHttpsRedirect(baseUrl: URL, location: String): URL? {
+            val resolved = runCatching { URL(baseUrl, location.trim()) }.getOrNull() ?: return null
+            return if (resolved.protocol.equals("https", ignoreCase = true)) resolved else null
+        }
+
+        /** 从标准 `SHA256SUMS` 文本中解析匹配 [assetName] 的 64 位 SHA-256 摘要。 */
+        internal fun parseSha256Sums(content: String, assetName: String): String? {
+            val target = assetName.trim()
+            if (target.isEmpty()) return null
+            for (rawLine in content.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty() || line.startsWith("#")) continue
+                val parts = line.split(Regex("\\s+"), limit = 2)
+                if (parts.size < 2) continue
+                val hash = parts[0].trim()
+                val file = parts[1].trim().removePrefix("*").substringAfterLast('/')
+                if (SHA256_REGEX.matches(hash) && file == target) {
+                    return hash.lowercase(Locale.US)
+                }
+            }
+            return null
+        }
+
+        /**
+         * 生成有序下载候选计划（纯函数，便于单测）：
+         * - 选中 GitHub 官方源：VPN 运行时首选经 Mirage 内部隧道直连官方，其次物理直连官方，最后兜底健康镜像；
+         * - 选中国内/自定义镜像源：优先物理直连所选与备用镜像，失败后若 VPN 运行则经内部隧道直连官方与镜像，最后物理直连官方兜底。
+         */
+        internal fun buildDownloadPlans(
+            activeSource: CoreSource,
+            allSources: List<CoreSource>,
+            rawDownloadUrl: String,
+            hasTunnel: Boolean,
+        ): List<DownloadAttempt> {
+            val officialUrl = rawDownloadUrl.trim()
+            if (!officialUrl.startsWith("https://", ignoreCase = true)) return emptyList()
+
+            val plans = mutableListOf<DownloadAttempt>()
+            fun addPlan(url: String, viaTunnel: Boolean, label: String) {
+                val u = url.trim()
+                if (!u.startsWith("https://", ignoreCase = true)) return
+                if (plans.none { it.url == u && it.viaTunnel == viaTunnel }) {
+                    plans.add(DownloadAttempt(u, viaTunnel, label))
+                }
+            }
+
+            fun prefixedUrl(prefix: String): String {
+                val p = prefix.trim()
+                return if (p.endsWith("/")) p + officialUrl else "$p/$officialUrl"
+            }
+
+            val mirrorSources = (listOf(activeSource) + allSources)
+                .filter { !it.downloadPrefix.isNullOrBlank() && it.downloadPrefix.trim().startsWith("https://", ignoreCase = true) }
+                .distinctBy { it.downloadPrefix!!.trim().trimEnd('/') }
+
+            if (activeSource.downloadPrefix.isNullOrBlank()) {
+                if (hasTunnel) {
+                    addPlan(officialUrl, viaTunnel = true, label = "Mirage 隧道 · GitHub 官方")
+                }
+                addPlan(officialUrl, viaTunnel = false, label = "直连 · GitHub 官方")
+                for (s in mirrorSources) {
+                    addPlan(prefixedUrl(s.downloadPrefix!!), viaTunnel = false, label = s.name)
+                    if (hasTunnel) {
+                        addPlan(prefixedUrl(s.downloadPrefix), viaTunnel = true, label = "Mirage 隧道 · ${s.name}")
+                    }
+                }
+            } else {
+                for (s in mirrorSources) {
+                    addPlan(prefixedUrl(s.downloadPrefix!!), viaTunnel = false, label = s.name)
+                }
+                if (hasTunnel) {
+                    addPlan(officialUrl, viaTunnel = true, label = "Mirage 隧道 · GitHub 官方")
+                    for (s in mirrorSources) {
+                        addPlan(prefixedUrl(s.downloadPrefix!!), viaTunnel = true, label = "Mirage 隧道 · ${s.name}")
+                    }
+                }
+                addPlan(officialUrl, viaTunnel = false, label = "直连 · GitHub 官方")
+            }
+            return plans
+        }
 
         @Volatile
         private var instance: CoreManager? = null

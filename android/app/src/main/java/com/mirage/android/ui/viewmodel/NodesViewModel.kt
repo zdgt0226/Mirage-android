@@ -75,7 +75,9 @@ class NodesViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val bestIndex = nodeRepo.testAllNodes()
             if (bestIndex != null && bestIndex in nodes.value.indices) {
-                nodeRepo.setSelected(bestIndex)
+                if (isAutoSelect.value) {
+                    nodeRepo.setSelected(bestIndex)
+                }
                 val best = nodes.value[bestIndex]
                 onBestSelected?.invoke(best, best.latencyMs ?: 0L)
             }

@@ -131,8 +131,27 @@ class CoreService : VpnService() {
         const val KEY_RESTART_DELAY_MS = "restart_delay_ms"
         const val KEY_ENABLED = "enabled"
 
+        /** 测活优选模式：异常时并发测速并热切到延迟最低的可用节点。 */
+        const val MODE_BEST = "best"
+        /** 顺序轮转模式：异常时按列表顺序切换至下一个候选节点。 */
+        const val MODE_NEXT = "next"
+        /** 锁定当前节点模式：关闭自动优选时使用，禁止切换其他节点，仅原地重连当前节点。 */
+        const val MODE_STAY = "stay"
+
         /** 内核请求外壳重启前的等待，沿用外壳原实现的 3000ms。 */
         const val RESTART_DELAY_MS = 3000
+
+        /**
+         * 结合节点页「自动优选」总开关计算应下发给内核的有效故障切换模式：
+         * - [autoSelect] 为 false 时强制返回 [MODE_STAY]，禁止内核自动优选或切换到其他节点；
+         * - [autoSelect] 为 true 时沿用非 [MODE_STAY] 的已配模式，缺省为 [MODE_BEST]。
+         */
+        fun effectiveFailoverMode(autoSelect: Boolean, configuredMode: String = MODE_BEST): String =
+            if (!autoSelect) {
+                MODE_STAY
+            } else {
+                configuredMode.takeIf { it.isNotBlank() && it != MODE_STAY } ?: MODE_BEST
+            }
 
         /**
          * 下发给内核的策略 JSON。
@@ -398,8 +417,17 @@ class CoreService : VpnService() {
      */
     private var physicalNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
-    /** 当前仍存活的物理网络。由 [netLock] 保护, 顺序即到达顺序, 末位是最新的一条。 */
-    private val physicalNetworks = LinkedHashSet<Network>()
+    /**
+     * 每条存活物理网络的最新能力快照 (Network -> (caps, 到达序号))。由 [netLock] 保护。
+     * 序号由 [netOrderSeq] 递增供给, 供 [PhysicalNetworkSelector] 做同级防抖 (更新到达的胜出)。
+     *
+     * Android 12–17 实测: registerDefaultNetworkCallback 内部的 NetworkRequest 不带
+     * NET_CAPABILITY_NOT_VPN, VPN 启动后会被 VPN 自身 (TRANSPORT_VPN) 截获而彻底失明,
+     * 不再收到任何物理 Wi-Fi 切换通知; 带 NET_CAPABILITY_NOT_VPN 的 physicalNetworkCallback
+     * 才能收到全部物理网。两个回调都喂本表, 选优统一走 [PhysicalNetworkSelector]。
+     */
+    private val physicalNetworkCaps = LinkedHashMap<Network, Pair<NetworkCapabilities, Long>>()
+    private var netOrderSeq = 0L
     private var screenReceiver: BroadcastReceiver? = null
     private var screenJob: Job? = null
     @Volatile
@@ -412,29 +440,52 @@ class CoreService : VpnService() {
     /**
      * 查找当前可用的物理公网出口 (排除 VPN 虚拟网卡与受限 APN)。
      *
-     * 优先取 `cm.activeNetwork` (在 `builder.establish()` 之前调用时它就是系统首选物理网);
-     * 若 `activeNetwork` 已切为 VPN (如 failover 复用 `tunFd`) 或暂为空, 回落扫描
-     * `cm.allNetworks` 并优先选择已通过连通性校验 (`NET_CAPABILITY_VALIDATED`) 的物理网。
+     * 统一扫描 `cm.allNetworks` (兼容 `cm.activeNetwork`), 把所有合法物理网络载入
+     * [physicalNetworkCaps] 后, 经 [reselectPhysicalNetwork] 走
+     * [PhysicalNetworkSelector.pickBest] 选优 —— 确保启动预探测与运行期回调遵循
+     * 同一套 `VALIDATED + ETHERNET > WIFI > CELLULAR` 规则。
      */
     @Suppress("DEPRECATION")
     private fun findPhysicalInternetNetwork(cm: ConnectivityManager?): Network? {
         if (cm == null) return null
-        val active = cm.activeNetwork
-        if (active != null && isPhysicalInternet(cm, active)) {
-            return active
-        }
-        var fallback: Network? = null
-        for (net in cm.allNetworks) {
-            val caps = cm.getNetworkCapabilities(net) ?: continue
-            if (!isPhysicalInternet(cm, net, caps)) continue
-            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                return net
+        val nets = LinkedHashSet<Network>()
+        cm.activeNetwork?.let { nets.add(it) }
+        cm.allNetworks.forEach { nets.add(it) }
+        synchronized(netLock) {
+            for (net in nets) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (!isPhysicalInternet(cm, net, caps)) continue
+                putPhysicalCapsLocked(net, caps)
             }
-            if (fallback == null) {
-                fallback = net
-            }
+            return reselectPhysicalNetwork(cm)
         }
-        return fallback
+    }
+
+    /**
+     * 更新/插入物理网络能力快照。必须在持有 [netLock] 时调用。
+     * 已出现的网络保留原到达序号 (只刷新能力快照, VALIDATED 升级不改变到达顺序);
+     * 新网络分配递增序号。
+     */
+    private fun putPhysicalCapsLocked(network: Network, caps: NetworkCapabilities) {
+        val prev = physicalNetworkCaps[network]
+        physicalNetworkCaps[network] = caps to (prev?.second ?: ++netOrderSeq)
+    }
+
+    /**
+     * 从 [physicalNetworkCaps] 选出最优物理网络并原子切换。必须在持有 [netLock] 时调用;
+     * 返回选中的网络 (无合法候选时为 null, 即真正的全网不可达)。
+     * 选优规则统一收敛在 [PhysicalNetworkSelector]:
+     * VALIDATED 且非认证门户绝对优先, 其次 ETHERNET > WIFI > CELLULAR > OTHER,
+     * 再次非计费优先, 最后当前网络优先与更新到达优先 (防抖粘性)。
+     */
+    private fun reselectPhysicalNetwork(cm: ConnectivityManager?): Network? {
+        val candidates = physicalNetworkCaps.mapNotNull { (net, snap) ->
+            PhysicalNetworkSelector.candidateOf(net, snap.first, snap.second)
+        }
+        val best = PhysicalNetworkSelector.pickBest(candidates, currentPhysicalNetwork?.networkHandle)
+        val bestNet = best?.let { b -> physicalNetworkCaps.keys.find { it.networkHandle == b.handle } }
+        switchTo(bestNet)
+        return bestNet
     }
 
     /**
@@ -445,10 +496,6 @@ class CoreService : VpnService() {
         if (n == currentPhysicalNetwork) return
         val old = currentPhysicalNetwork
         currentPhysicalNetwork = n
-        if (n != null) {
-            physicalNetworks.remove(n)
-            physicalNetworks.add(n)
-        }
         LogStore.append("[core] 底层物理网络切换: $old -> $n (handle=${n?.networkHandle ?: 0L})")
         // 网络回调可能在任何一次 start 之前触发, 此时原生库尚未装载:
         // 直接调用会连抛三次 UnsatisfiedLinkError, 虽被 runCatching 兜住但会污染日志。
@@ -538,7 +585,10 @@ class CoreService : VpnService() {
             runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
             physicalNetworkCallback = null
         }
-        synchronized(netLock) { physicalNetworks.clear() }
+        synchronized(netLock) {
+            physicalNetworkCaps.clear()
+            netOrderSeq = 0L
+        }
         screenReceiver?.let {
             runCatching { unregisterReceiver(it) }
             screenReceiver = null
@@ -905,6 +955,10 @@ class CoreService : VpnService() {
             if (!usedAllowList) {
                 runCatching { builder.addDisallowedApplication(packageName) }
                     .onFailure { log("[core] 自身应用排除 VPN 失败: ${it.message}") }
+                // 公共 Wi-Fi 认证门户放行: 系统若装有认证门户登录组件, 一并排除在 VPN 之外,
+                // 防止门户认证页被隧道劫持后卡在「已连接但无法上网」。
+                // 未安装该包时 addDisallowedApplication 不报错, runCatching 兜底静默忽略。
+                runCatching { builder.addDisallowedApplication("com.android.captiveportallogin") }
             }
 
             val established = try { builder.establish() } catch (e: Exception) {
@@ -1026,29 +1080,32 @@ class CoreService : VpnService() {
             if (networkCallback == null) {
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        if (isPhysicalInternet(cm, network, null)) {
-                            switchTo(network)
+                        val caps = cm.getNetworkCapabilities(network) ?: return
+                        // 默认网络回调同样会在隧道起来后收到 VPN 默认网: 非物理网直接忽略,
+                        // 不污染 physicalNetworkCaps。
+                        if (!isPhysicalInternet(cm, network, caps)) return
+                        synchronized(netLock) {
+                            putPhysicalCapsLocked(network, caps)
+                            reselectPhysicalNetwork(cm)
                         }
                     }
 
                     override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                        if (isPhysicalInternet(cm, network, networkCapabilities)) {
-                            switchTo(network)
-                        } else {
-                            synchronized(netLock) {
-                                physicalNetworks.remove(network)
-                                if (currentPhysicalNetwork == network) {
-                                    switchTo(physicalNetworks.lastOrNull { it != network })
-                                }
-                            }
+                        if (!isPhysicalInternet(cm, network, networkCapabilities)) return
+                        synchronized(netLock) {
+                            putPhysicalCapsLocked(network, networkCapabilities)
+                            reselectPhysicalNetwork(cm)
                         }
                     }
 
                     override fun onLost(network: Network) {
                         synchronized(netLock) {
-                            if (currentPhysicalNetwork == network) {
-                                // 不直接置 null: 可能还有别的物理网在线 (关 Wi-Fi 落到蜂窝)。
-                                switchTo(physicalNetworks.lastOrNull { it != network })
+                            // onLost 时 getNetworkCapabilities 可能已返回 null，按是否曾登记在
+                            // physicalNetworkCaps 判定即可（VPN 网络从未入表，天然免疫）。
+                            if (physicalNetworkCaps.remove(network) != null) {
+                                // 不直接置 null: 可能还有别的物理网在线 (关 Wi-Fi 落到蜂窝),
+                                // 统一交 reselectPhysicalNetwork 平滑回落。
+                                reselectPhysicalNetwork(cm)
                             }
                         }
                     }
@@ -1063,17 +1120,18 @@ class CoreService : VpnService() {
             }
 
             if (physicalNetworkCallback == null) {
-                // 第二个回调: 只管「物理网还在不在」。理由见 physicalNetworkCallback 的注释 ——
-                // 默认网络回调在隧道起来之后可能再也收不到物理网的 onLost。
+                // 第二个回调: Android 12–17 上唯一可靠的物理网通知来源 (默认网络回调的
+                // 内部请求不带 NET_CAPABILITY_NOT_VPN, 隧道起来后会被 VPN 自身截获而失明)。
+                // 所有物理网变化都喂 physicalNetworkCaps 并统一走 reselectPhysicalNetwork。
                 val physCb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        if (!isPhysicalInternet(cm, network, null)) return
+                        val caps = cm.getNetworkCapabilities(network) ?: return
+                        if (!isPhysicalInternet(cm, network, caps)) return
                         synchronized(netLock) {
-                            physicalNetworks.remove(network)
-                            physicalNetworks.add(network)
-                            // 只在当前无网时顶上。有网时不抢 —— 选哪一条是默认网络回调的职责,
-                            // 这里擅自切换会在 Wi-Fi 与蜂窝同时在线时把流量绑到蜂窝上。
-                            if (currentPhysicalNetwork == null) switchTo(network)
+                            putPhysicalCapsLocked(network, caps)
+                            // 不再受限于 currentPhysicalNetwork == null: 新物理网 (如 Wi-Fi)
+                            // 一出现就进入统一选优, VALIDATED 后立即抢占蜂窝。
+                            reselectPhysicalNetwork(cm)
                         }
                     }
 
@@ -1081,29 +1139,25 @@ class CoreService : VpnService() {
                         network: Network,
                         networkCapabilities: NetworkCapabilities,
                     ) {
-                        val ok = isPhysicalInternet(cm, network, networkCapabilities)
                         synchronized(netLock) {
-                            if (ok) {
-                                physicalNetworks.remove(network)
-                                physicalNetworks.add(network)
-                                if (currentPhysicalNetwork == null) switchTo(network)
+                            if (isPhysicalInternet(cm, network, networkCapabilities)) {
+                                putPhysicalCapsLocked(network, networkCapabilities)
                             } else {
                                 // 失去上网能力等同于消失 (受限 APN、认证门户未过等)。
-                                physicalNetworks.remove(network)
-                                if (currentPhysicalNetwork == network) {
-                                    switchTo(physicalNetworks.lastOrNull())
-                                }
+                                physicalNetworkCaps.remove(network)
                             }
+                            // Wi-Fi 从「刚连上未 VALIDATED」变为「VALIDATED」的瞬间,
+                            // 这里会立刻触发 reselect 并切换。
+                            reselectPhysicalNetwork(cm)
                         }
                     }
 
                     override fun onLost(network: Network) {
                         synchronized(netLock) {
-                            physicalNetworks.remove(network)
-                            if (currentPhysicalNetwork == network) {
-                                // 退到还活着的那条; 一条都不剩才是真正的全网不可达。
-                                switchTo(physicalNetworks.lastOrNull())
-                            }
+                            physicalNetworkCaps.remove(network)
+                            // Wi-Fi 断开时立即平滑回落到存活的蜂窝网;
+                            // 一条都不剩才是真正的全网不可达。
+                            reselectPhysicalNetwork(cm)
                         }
                     }
                 }
@@ -1840,7 +1894,10 @@ class CoreService : VpnService() {
                 udpMux = vpnPrefs.getBoolean("udp_mux", true),
                 autoReconnect = SettingsStore.isAutoReconnect(context),
                 checkIntervalSec = SettingsStore.getCheckIntervalSec(context),
-                failoverMode = SettingsStore.getFailoverMode(context),
+                failoverMode = FailoverControl.effectiveFailoverMode(
+                    autoSelect = NodeStore.isAutoSelect(context),
+                    configuredMode = SettingsStore.getFailoverMode(context),
+                ),
                 nodes = NodeStore.getNodes(context),
                 outboundMode = routingPrefs.getInt("outbound_mode", 0),
                 rulesJson = RuleStore.toJson(context),
@@ -1944,7 +2001,10 @@ class CoreService : VpnService() {
                 .getBoolean("udp_mux", true),
             autoReconnect: Boolean = SettingsStore.isAutoReconnect(context),
             checkIntervalSec: Int = SettingsStore.getCheckIntervalSec(context),
-            failoverMode: String = SettingsStore.getFailoverMode(context),
+            failoverMode: String = FailoverControl.effectiveFailoverMode(
+                autoSelect = NodeStore.isAutoSelect(context),
+                configuredMode = SettingsStore.getFailoverMode(context),
+            ),
             outboundMode: Int = context.getSharedPreferences("mirage_routing_prefs", Context.MODE_PRIVATE)
                 .getInt("outbound_mode", 0)
         ): Intent = Intent(context, CoreService::class.java).apply {
@@ -2038,4 +2098,94 @@ class CoreService : VpnService() {
             "208.0.0.0" to 4,
         )
     }
+}
+
+/**
+ * 物理网络优选器 (纯数据, 纯 JVM 可单测; 不依赖任何 Android 运行时类)。
+ *
+ * 背景 (真机 dumpsys connectivity 实证): Android 12–17 上
+ * `registerDefaultNetworkCallback` 内部的 NetworkRequest 不带 NET_CAPABILITY_NOT_VPN,
+ * VPN 启动后会被 VPN 自身 (TRANSPORT_VPN) 截获而彻底失明, 不再收到任何物理 Wi-Fi
+ * 切换通知; 带 NET_CAPABILITY_NOT_VPN 的 physicalNetworkCallback 才能收到全部物理网
+ * 及其完整 NetworkCapabilities。本对象把「隧道当前该绑哪条物理网」的判定收敛为
+ * 纯函数, 启动预探测与运行期回调共用同一套规则。
+ */
+internal object PhysicalNetworkSelector {
+
+    const val TRANSPORT_ETHERNET = 3
+    const val TRANSPORT_WIFI = 2
+    const val TRANSPORT_CELLULAR = 1
+    const val TRANSPORT_OTHER = 0
+
+    /** 物理网候选 (由 Network + NetworkCapabilities 转出的纯数据快照)。 */
+    data class Candidate(
+        val handle: Long,
+        val isVpn: Boolean,
+        val hasNotVpn: Boolean,
+        val hasInternet: Boolean,
+        val hasNotRestricted: Boolean,
+        val hasValidated: Boolean,
+        val hasCaptivePortal: Boolean,
+        val hasNotMetered: Boolean,
+        val transportRank: Int,
+        val order: Long,
+    )
+
+    /** 是否为合法的物理公网出口 (排除 VPN 虚拟网卡与受限 APN)。 */
+    fun isEligible(c: Candidate): Boolean =
+        !c.isVpn && c.hasNotVpn && c.hasInternet && c.hasNotRestricted
+
+    /**
+     * 选出最优物理网。优先级 (降序):
+     * 1. VALIDATED 且非认证门户绝对优先 —— 防止刚关联未联网的 Wi-Fi 或公共认证门户
+     *    Wi-Fi 抢占已健康的 5G 网络;
+     * 2. 若均未校验, 避免选认证门户;
+     * 3. transportRank: ETHERNET (3) > WIFI (2) > CELLULAR (1) > OTHER (0) ——
+     *    一旦 Wi-Fi 通过 VALIDATED, 立即抢占蜂窝网;
+     * 4. 非计费网络优先于计费网络;
+     * 5. 防抖粘性: 以上全部相同时优先保留当前网络 (handle == currentHandle),
+     *    其次 order 更大 (更新到达的同类网络) 胜出。
+     */
+    fun pickBest(candidates: List<Candidate>, currentHandle: Long? = null): Candidate? {
+        val eligible = candidates.filter { isEligible(it) }
+        if (eligible.isEmpty()) return null
+        return eligible.maxWithOrNull(Comparator { a, b ->
+            var cmp = rank(a.hasValidated && !a.hasCaptivePortal)
+                .compareTo(rank(b.hasValidated && !b.hasCaptivePortal))
+            if (cmp == 0) cmp = rank(!a.hasCaptivePortal).compareTo(rank(!b.hasCaptivePortal))
+            if (cmp == 0) cmp = a.transportRank.compareTo(b.transportRank)
+            if (cmp == 0) cmp = rank(a.hasNotMetered).compareTo(rank(b.hasNotMetered))
+            if (cmp == 0 && currentHandle != null) {
+                val aCur = if (a.handle == currentHandle) 1 else 0
+                val bCur = if (b.handle == currentHandle) 1 else 0
+                cmp = aCur.compareTo(bCur)
+            }
+            if (cmp == 0) cmp = a.order.compareTo(b.order)
+            cmp
+        })
+    }
+
+    private fun rank(b: Boolean): Int = if (b) 1 else 0
+
+    /** 传输层优先级: ETHERNET > WIFI > CELLULAR > OTHER (常量均为 API 21, 兼容 minSdk 26)。 */
+    fun transportRankOf(caps: NetworkCapabilities): Int = when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> TRANSPORT_ETHERNET
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> TRANSPORT_WIFI
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> TRANSPORT_CELLULAR
+        else -> TRANSPORT_OTHER
+    }
+
+    /** 把 Android Network + NetworkCapabilities 转为 [Candidate] (常量均为 API 21–23, 兼容 minSdk 26)。 */
+    fun candidateOf(network: Network, caps: NetworkCapabilities, order: Long): Candidate = Candidate(
+        handle = network.networkHandle,
+        isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+        hasNotVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+        hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+        hasNotRestricted = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED),
+        hasValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        hasCaptivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
+        hasNotMetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+        transportRank = transportRankOf(caps),
+        order = order,
+    )
 }

@@ -60,7 +60,8 @@ data class OnlineReleaseInfo(
     val downloadUrl: String,
     val sizeBytes: Long,
     val targetAbi: String,
-    val expectedSha256: String? = null
+    val expectedSha256: String? = null,
+    val sha256SumsUrl: String? = null,
 ) {
     val formattedSize: String get() {
         return when {

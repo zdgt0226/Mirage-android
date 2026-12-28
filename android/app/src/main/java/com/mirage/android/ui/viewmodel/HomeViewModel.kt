@@ -8,16 +8,19 @@ import com.mirage.android.data.model.TrafficStats
 import com.mirage.android.data.model.VpnState
 import com.mirage.android.data.repository.NodeRepository
 import com.mirage.android.data.repository.VpnRepository
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val nodeRepo = NodeRepository.getInstance(application)
     private val vpnRepo = VpnRepository.getInstance(application)
+    private var autoSelectJob: Job? = null
 
     val vpnState: StateFlow<VpnState> = vpnRepo.vpnState
     val trafficStats: StateFlow<TrafficStats> = vpnRepo.trafficStats
@@ -30,6 +33,17 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     val selectedNode: StateFlow<Node?> = combine(nodeRepo.nodes, nodeRepo.selectedIndex) { nodes, index ->
         if (index in nodes.indices) nodes[index] else null
     }.stateIn(viewModelScope, SharingStarted.Eagerly, nodeRepo.getSelectedNode())
+
+    init {
+        viewModelScope.launch {
+            nodeRepo.isAutoSelect.collect { enabled ->
+                if (!enabled) {
+                    autoSelectJob?.cancel()
+                    autoSelectJob = null
+                }
+            }
+        }
+    }
 
     fun setOutboundMode(mode: Int) {
         vpnRepo.setOutboundMode(mode)
@@ -46,18 +60,28 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         if (vpnState.value.isRunning) {
             disconnect()
         } else {
+            if (autoSelectJob?.isActive == true) {
+                return
+            }
             val nodes = nodeRepo.nodes.value
             if (nodes.isEmpty()) {
                 onNoNode()
                 return
             }
             if (nodeRepo.isAutoSelect.value && nodes.size > 1) {
-                viewModelScope.launch {
-                    val best = nodeRepo.testAllNodes()
-                    if (best != null) {
-                        nodeRepo.setSelected(best)
+                autoSelectJob = viewModelScope.launch {
+                    try {
+                        val best = nodeRepo.testAllNodes()
+                        // 二次校验：测速期间若用户关闭了「自动优选」，绝不覆写选定节点。
+                        if (isActive && nodeRepo.isAutoSelect.value && best != null) {
+                            nodeRepo.setSelected(best)
+                        }
+                        if (isActive) {
+                            onProceedConnect()
+                        }
+                    } finally {
+                        autoSelectJob = null
                     }
-                    onProceedConnect()
                 }
             } else {
                 onProceedConnect()
@@ -70,6 +94,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
+        autoSelectJob?.cancel()
+        autoSelectJob = null
         vpnRepo.stopVpn()
     }
 

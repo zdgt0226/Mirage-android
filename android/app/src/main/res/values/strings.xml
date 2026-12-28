@@ -34,7 +34,7 @@
     <string name="core_mgr_active">当前激活内核:</string>
     <string name="core_mgr_downloading">正在下载在线内核...</string>
     <string name="core_mgr_source">内核更新源</string>
-    <string name="core_mgr_source_mirror">国内极速镜像 (ghfast.top) ▾</string>
+    <string name="core_mgr_source_mirror">国内加速镜像 1 (gh-proxy.com) ▾</string>
     <string name="core_mgr_check_github">检查 GitHub 在线内核 (Releases)</string>
     <string name="core_mgr_import_local">导入本地 (.so)</string>
     <string name="core_mgr_restore_builtin">恢复内置默认</string>
@@ -347,7 +347,7 @@
     <string name="done">完成</string>
     <string name="core_source_title">选择内核更新源</string>
     <string name="core_source_name_hint">更新源名称 (如: 我的私有源)</string>
-    <string name="core_source_prefix_hint">下载加速前缀 (可选，如: https://ghfast.top/)</string>
+    <string name="core_source_prefix_hint">下载加速前缀 (可选，如: https://gh-proxy.com/)</string>
     <string name="core_source_add_title">添加自定义内核更新源</string>
     <string name="core_querying_github">正在查询 GitHub Releases...</string>
     <string name="core_no_compatible">暂无与当前架构 (%1$s) 兼容的在线内核</string>

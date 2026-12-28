@@ -48,6 +48,7 @@ object ConfigBackup {
         val appFilter: AppFilterConfig? = null,
         val autoReconnect: Boolean? = null,
         val failoverMode: String? = null,
+        val autoSelect: Boolean? = null,
         val testMethod: String? = null,
         val poolSize: Int? = null,
         val version: Int = BACKUP_VERSION,
@@ -122,6 +123,7 @@ object ConfigBackup {
 
         data.autoReconnect?.let { root.put("auto_reconnect", it) }
         data.failoverMode?.let { root.put("failover_mode", it) }
+        data.autoSelect?.let { root.put("auto_select", it) }
         data.testMethod?.let { root.put("test_method", it) }
         data.poolSize?.let { root.put("pool_size", it) }
 
@@ -206,6 +208,7 @@ object ConfigBackup {
 
         val autoReconnect = optBooleanOrNull(root, "auto_reconnect")
         val failoverMode = optNonNullString(root, "failover_mode")
+        val autoSelect = optBooleanOrNull(root, "auto_select")
         val testMethod = optNonNullString(root, "test_method")
         val poolSize = optIntInRange(root, "pool_size", 1..64)
         val version = root.optInt("version", 2)
@@ -231,6 +234,7 @@ object ConfigBackup {
             appFilter = appFilter,
             autoReconnect = autoReconnect,
             failoverMode = failoverMode,
+            autoSelect = autoSelect,
             testMethod = testMethod,
             poolSize = poolSize,
             version = version,
@@ -419,6 +423,7 @@ object ConfigBackup {
             appFilter = AppFilterStore.getConfig(ctx),
             autoReconnect = SettingsStore.isAutoReconnect(ctx),
             failoverMode = SettingsStore.getFailoverMode(ctx),
+            autoSelect = NodeStore.isAutoSelect(ctx),
             testMethod = NodeStore.getTestMethod(ctx),
             poolSize = NodeStore.getPoolSize(ctx),
             version = BACKUP_VERSION,
@@ -484,7 +489,14 @@ object ConfigBackup {
 
         // 通用设置
         data.autoReconnect?.let { SettingsStore.setAutoReconnect(ctx, it) }
-        data.failoverMode?.let { SettingsStore.setFailoverMode(ctx, it) }
+        data.autoSelect?.let { NodeStore.setAutoSelect(ctx, it) }
+        val effectiveFailoverMode = com.mirage.android.CoreService.FailoverControl.effectiveFailoverMode(
+            autoSelect = NodeStore.isAutoSelect(ctx),
+            configuredMode = data.failoverMode ?: SettingsStore.getFailoverMode(ctx),
+        )
+        if (data.failoverMode != null || data.autoSelect != null) {
+            SettingsStore.setFailoverMode(ctx, effectiveFailoverMode)
+        }
         data.testMethod?.let { NodeStore.setTestMethod(ctx, it) }
         data.poolSize?.let { NodeStore.setPoolSize(ctx, it) }
 

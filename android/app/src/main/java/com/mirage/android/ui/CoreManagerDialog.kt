@@ -19,6 +19,7 @@ import com.mirage.android.core.CoreSource
 import com.mirage.android.data.model.CoreInfo
 import com.mirage.android.databinding.DialogCoreManagerBinding
 import com.mirage.android.ui.adapter.CoreAdapter
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -34,6 +35,7 @@ class CoreManagerDialog(
     private var alertDialog: AlertDialog? = null
     private var binding: DialogCoreManagerBinding? = null
     private var adapter: CoreAdapter? = null
+    private var activeDownloadJob: Job? = null
 
     fun show() {
         binding = DialogCoreManagerBinding.inflate(LayoutInflater.from(context))
@@ -109,6 +111,10 @@ class CoreManagerDialog(
             .setView(b.root)
             .setPositiveButton(R.string.done, null)
             .create()
+        alertDialog?.setOnDismissListener {
+            activeDownloadJob?.cancel()
+            activeDownloadJob = null
+        }
 
         alertDialog?.show()
     }
@@ -147,7 +153,7 @@ class CoreManagerDialog(
         val etName = android.widget.EditText(context).apply { hint = context.getString(R.string.core_source_name_hint) }
         val etApiUrl = android.widget.EditText(context).apply {
             hint = "GitHub Releases API URL"
-            setText("https://api.github.com/repos/zdgt0226/Mirage-rs/releases")
+            setText(CoreManager.DEFAULT_API_URL)
         }
         val etDownloadPrefix = android.widget.EditText(context).apply {
             hint = context.getString(R.string.core_source_prefix_hint)
@@ -255,17 +261,27 @@ class CoreManagerDialog(
         b.btnCheckOnlineCore.text = context.getString(R.string.core_downloading_btn, release.tagName)
 
         android.util.Log.i("Mirage", "[loader] 开始下载在线内核: ${release.tagName} from ${release.downloadUrl} (期望SHA256: ${release.expectedSha256 ?: "未指定"})")
-        scope.launch {
-            val result = coreManager.downloadAndImportRelease(release) { percent ->
-                b.root.post {
-                    b.progressBarDownload.progress = percent
-                    b.tvDownloadPercent.text = "$percent%"
-                }
-            }
+        activeDownloadJob?.cancel()
+        activeDownloadJob = scope.launch {
+            val result = coreManager.downloadAndImportRelease(
+                release = release,
+                onStatus = { status ->
+                    b.root.post {
+                        b.tvDownloadStatus.text = "${release.tagName} · $status"
+                    }
+                },
+                onProgress = { percent ->
+                    b.root.post {
+                        b.progressBarDownload.progress = percent
+                        b.tvDownloadPercent.text = "$percent%"
+                    }
+                },
+            )
 
             b.layoutDownloadProgress.visibility = android.view.View.GONE
             b.btnCheckOnlineCore.isEnabled = true
             b.btnCheckOnlineCore.text = context.getString(R.string.core_mgr_check_github)
+            activeDownloadJob = null
 
             result.onSuccess { core ->
                 android.util.Log.i("Mirage", "[loader] 在线内核下载并校验通过: ${core.name} (SHA: ${core.sha256})")

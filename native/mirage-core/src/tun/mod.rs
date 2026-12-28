@@ -48,11 +48,11 @@ use std::time::{Duration, Instant};
 use smoltcp::iface::{Config as IfConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp as stcp;
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Address};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv6Address};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use crate::engine::{Engine, TUN_ADDR_V4, TUN_DNS_V4, TUN_PEER_V4};
+use crate::engine::{Engine, TUN_ADDR_V4, TUN_ADDR_V6, TUN_DNS_V4, TUN_PEER_V4, TUN_PEER_V6};
 use crate::tun::buffer_pool::PooledBuf;
 use crate::tun::device::TunDevice;
 
@@ -90,6 +90,12 @@ pub struct TunConfig {
     pub local_addr: Ipv4Address,
     pub dns_addr: Ipv4Address,
     pub peer_addr: Ipv4Address,
+    /// TUN 接口 IPv6 地址 (/128)。**必须**与 Android `CoreService.kt` 中
+    /// `builder.addAddress("fdfe:dcba:9876::1", 128)` 一致, 否则 smoltcp 的 IPv6
+    /// 应答会被内核以非本地地址拒收 (IPv6 TCP 黑洞)。
+    pub local_addr_v6: Ipv6Address,
+    /// TUN 对端 IPv6 地址 (点对点网关, smoltcp 默认 IPv6 路由下一跳)。
+    pub peer_addr_v6: Ipv6Address,
 }
 
 impl Default for TunConfig {
@@ -99,8 +105,37 @@ impl Default for TunConfig {
             local_addr: TUN_ADDR_V4.parse().unwrap(),
             dns_addr: TUN_DNS_V4.parse().unwrap(),
             peer_addr: TUN_PEER_V4.parse().unwrap(),
+            local_addr_v6: TUN_ADDR_V6.parse().unwrap(),
+            peer_addr_v6: TUN_PEER_V6.parse().unwrap(),
         }
     }
+}
+
+/// 构建 smoltcp `Interface` 并完成 TUN 透明代理的地址与路由配置:
+/// - 同时注册 IPv4 (/32) 与 IPv6 (/128) 接口地址 (IPv6 地址必须与 Android 侧
+///   VpnService.Builder 添加的地址一致, 否则 SYN-ACK 被内核拒收);
+/// - 同时添加 IPv4 与 IPv6 默认路由 (各自指向对端网关), 消除「IPv6 包能进栈
+///   但应答无路由可回」的 IPv6 TCP 黑洞;
+/// - `set_any_ip(true)`: 透明代理关键开关 —— 接受发往**任意地址**的包 (TUN 里
+///   目的地址是真实目标, 非本机地址), 并允许以任意源地址发出应答 (SYN-ACK 源 =
+///   客户端连接的目的地址)。没有它, smoltcp 只认自己接口地址的包, SYN 进不来、
+///   SYN-ACK 也发不出。
+fn build_tun_interface(cfg: &TunConfig, device: &mut TunDevice, now: SmolInstant) -> Interface {
+    let mut iface = Interface::new(IfConfig::new(HardwareAddress::Ip), device, now);
+    iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(cfg.local_addr), 32));
+        let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(cfg.local_addr_v6), 128));
+    });
+    iface
+        .routes_mut()
+        .add_default_ipv4_route(cfg.peer_addr)
+        .ok();
+    iface
+        .routes_mut()
+        .add_default_ipv6_route(cfg.peer_addr_v6)
+        .ok();
+    iface.set_any_ip(true);
+    iface
 }
 
 /// smoltcp 栈 + socket 集。所有 socket 访问都在这把锁下 (**不得在持锁时 await**,
@@ -251,24 +286,9 @@ impl TunStack {
             libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         };
 
-        let if_cfg = IfConfig::new(HardwareAddress::Ip);
         let start = Instant::now();
         let mut device = TunDevice::new(cfg.mtu);
-        let mut iface = Interface::new(if_cfg, &mut device, smol_now(start));
-        iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(cfg.local_addr), 32));
-        });
-        iface
-            .routes_mut()
-            .add_default_ipv4_route(cfg.peer_addr)
-            .ok();
-        // 透明代理关键开关: 接受发往**任意地址**的包 (TUN 里目的地址是真实目标, 非本机
-        // 地址), 并允许以任意源地址发出应答 (SYN-ACK 源 = 客户端连接的目的地址)。
-        // 没有它, smoltcp 只认自己接口地址的包, SYN 进不来、SYN-ACK 也发不出。
-        iface.set_any_ip(true);
-        // 假 IP 段路由也收进来 (App 端 addRoute("198.18.0.0", 15) 后, 目的为 fake-IP
-        // 的包同样要过 smoltcp; 默认路由已覆盖, 这里显式加是为了语义清晰)。
-        // (smoltcp 路由表只有一条默认路由, 已足够。)
+        let iface = build_tun_interface(&cfg, &mut device, smol_now(start));
 
         let inner = Arc::new(StdMutex::new(TunInner {
             iface,
@@ -1364,5 +1384,97 @@ mod tests {
             "达到硬上限必须拒绝新建"
         );
         assert!(!prescan_socket_capacity_allows(MAX_TCP_SOCKETS + 1));
+    }
+
+    /// 构造一个带合法 TCP 校验和的 IPv6 TCP SYN 包 (仅测试用)。
+    /// TCP 校验和覆盖 IPv6 伪头 (源/目的地址 + 零填充 + 下一头部 + 段长度) + TCP 段。
+    fn build_ipv6_tcp_syn(
+        src: Ipv6Address,
+        src_port: u16,
+        dst: Ipv6Address,
+        dst_port: u16,
+    ) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(60);
+        // IPv6 固定头: version 6, 流标签/流量类别 0, 载荷长 20, 下一头部 TCP, hop limit 64
+        pkt.push(0x60);
+        pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
+        pkt.extend_from_slice(&20u16.to_be_bytes());
+        pkt.push(u8::from(IpProtocol::Tcp));
+        pkt.push(64);
+        pkt.extend_from_slice(&src.octets());
+        pkt.extend_from_slice(&dst.octets());
+        // TCP 头: 数据偏移 5 (20B), flags=SYN, 窗口 64240, 校验和占位后填
+        pkt.extend_from_slice(&src_port.to_be_bytes());
+        pkt.extend_from_slice(&dst_port.to_be_bytes());
+        pkt.extend_from_slice(&0u32.to_be_bytes()); // seq
+        pkt.extend_from_slice(&0u32.to_be_bytes()); // ack
+        pkt.push(0x50); // data offset = 5 << 4
+        pkt.push(0x02); // SYN
+        pkt.extend_from_slice(&64240u16.to_be_bytes()); // window
+        pkt.extend_from_slice(&[0, 0]); // checksum placeholder
+        pkt.extend_from_slice(&[0, 0]); // urgent pointer (2B)
+        let tcp_start = 40;
+        // RFC 8200 §8.1 IPv6 伪头: src(16) + dst(16) + upper-layer length(4B BE) + zeros(3B) + next_header(1B)
+        let mut pseudo = Vec::with_capacity(60);
+        pseudo.extend_from_slice(&src.octets());
+        pseudo.extend_from_slice(&dst.octets());
+        pseudo.extend_from_slice(&20u32.to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, u8::from(IpProtocol::Tcp)]);
+        pseudo.extend_from_slice(&pkt[tcp_start..]);
+        let csum = crate::tun::udp::checksum_public(&pseudo);
+        pkt[tcp_start + 16..tcp_start + 18].copy_from_slice(&csum.to_be_bytes());
+        pkt
+    }
+
+    /// [IPv6] 回归防线: 协议栈必须同时具备 IPv6 接口地址与默认 IPv6 路由,
+    /// 使发往公网的 IPv6 TCP SYN 能得到合法 SYN-ACK (消除 IPv6 TCP 黑洞)。
+    /// 仅使用 RFC 3849 文档地址 (2001:db8::/32) 与 TUN 自身 ULA 地址。
+    #[test]
+    fn ipv6_syn_gets_synack_via_default_route() {
+        use smoltcp::wire::{Ipv6Packet, TcpPacket};
+
+        let cfg = TunConfig::default();
+        let mut device = TunDevice::new(TUN_MTU);
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut iface = build_tun_interface(&cfg, &mut device, SmolInstant::ZERO);
+
+        // catcher: 与 prescan 路径一致 (精确绑定目标地址与端口 443)。
+        let dst_v6: Ipv6Address = "2001:db8::1".parse().unwrap();
+        let src_v6: Ipv6Address = "fdfe:dcba:9876::1".parse().unwrap();
+        let mut sock = stcp::Socket::new(
+            stcp::SocketBuffer::new(vec![0u8; 1024]),
+            stcp::SocketBuffer::new(vec![0u8; 1024]),
+        );
+        configure_tcp_socket(&mut sock);
+        let handle = sockets.add(sock);
+        sockets
+            .get_mut::<stcp::Socket>(handle)
+            .listen(smoltcp::wire::IpListenEndpoint {
+                addr: Some(IpAddress::Ipv6(dst_v6)),
+                port: 443,
+            })
+            .unwrap();
+
+        // 入站: fdfe:dcba:9876::1:54321 → 2001:db8::1:443 的 TCP SYN。
+        let syn = build_ipv6_tcp_syn(src_v6, 54321, dst_v6, 443);
+        device.push_rx(PooledBuf::from_slice(&syn));
+
+        iface.poll(SmolInstant::from_millis(1), &mut device, &mut sockets);
+
+        let tx = device
+            .pop_tx()
+            .expect("IPv6 SYN 必须产出 SYN-ACK 应答包 (默认 IPv6 路由缺失时会黑洞)");
+        let ip = Ipv6Packet::new_checked(tx.as_slice()).expect("应答包必须是合法 IPv6 包");
+        assert_eq!(
+            ip.src_addr(),
+            dst_v6,
+            "SYN-ACK 源地址必须是客户端连接的目的地址 (any_ip 模式)"
+        );
+        assert_eq!(ip.dst_addr(), src_v6, "SYN-ACK 目的地址必须是客户端源地址");
+        assert_eq!(ip.next_header(), IpProtocol::Tcp);
+        let tcp = TcpPacket::new_checked(ip.payload()).expect("应答包必须含合法 TCP 头");
+        assert_eq!(tcp.src_port(), 443);
+        assert_eq!(tcp.dst_port(), 54321);
+        assert!(tcp.syn() && tcp.ack(), "应答包 TCP flags 必须含 SYN+ACK");
     }
 }

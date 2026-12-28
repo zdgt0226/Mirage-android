@@ -1105,12 +1105,12 @@ private fun testAll(context: Context, viewModel: NodesViewModel) {
             return@testAllWithSort
         }
         val best = sorted.first()
-        // 原实现用 Snackbar 并锚定悬浮底栏。底栏在本次重构里没了, 锚点也就没了;
-        // 这里退回 Toast, 并直接选中最优节点 —— 原来那个「选最快」动作按钮
-        // 在没有 Snackbar 的情况下无处安放, 而让用户测完速再自己去点一遍
-        // 等于把唯一有用的结果丢掉。
-        val idx = viewModel.nodes.value.indexOfFirst { it.uri == best.first.uri }
-        if (idx >= 0) viewModel.selectNode(idx)
+        // 仅在开启「自动优选」时才自动选中并热切到最快节点；
+        // 关闭「自动优选」时仅更新延迟并提示最快节点，绝不篡改用户当前选定的节点。
+        if (viewModel.isAutoSelect.value) {
+            val idx = viewModel.nodes.value.indexOfFirst { it.uri == best.first.uri }
+            if (idx >= 0) viewModel.selectNode(idx)
+        }
         Toast.makeText(
             context,
             context.getString(

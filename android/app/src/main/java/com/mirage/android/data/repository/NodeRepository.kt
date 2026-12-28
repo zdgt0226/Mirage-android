@@ -243,6 +243,14 @@ class NodeRepository(private val context: Context) {
     fun setAutoSelect(enabled: Boolean) {
         _isAutoSelect.value = enabled
         prefs.edit().putBoolean(KEY_AUTO_SELECT, enabled).apply()
+        val effectiveMode = com.mirage.android.CoreService.FailoverControl.effectiveFailoverMode(
+            autoSelect = enabled,
+            configuredMode = com.mirage.android.core.SettingsStore.getFailoverMode(context),
+        )
+        com.mirage.android.core.SettingsStore.setFailoverMode(context, effectiveMode)
+        CoreController.runWhenConnected(PENDING_PUSH_FAILOVER_MODE) {
+            CoreController.setFailoverMode(effectiveMode)
+        }
     }
 
     fun setTestMethod(method: String) {
@@ -407,6 +415,7 @@ class NodeRepository(private val context: Context) {
         private const val KEY_POOL = "pool_size"
         private const val KEY_AUTO_SELECT = "auto_select"
         private const val KEY_TEST_METHOD = "test_method"
+        private const val PENDING_PUSH_FAILOVER_MODE = "pushFailoverMode"
 
         /** 走内核完整握手。默认值。 */
         const val METHOD_CONNECT = "connect"
