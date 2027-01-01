@@ -506,6 +506,34 @@ where
     }
 }
 
+/// [C3] TLS ClientHello 透明故障转移上限: 1 次首试 + 最多 2 次重放
+/// (对齐上游 hikyaku maxReplays = 2)。
+const MAX_TLS_REPLAY_ATTEMPTS: usize = 3;
+/// [C3] 透明故障转移首响应等待上限 (仅前两次尝试生效, 防半死 NAT 池连接
+/// 卡死到空闲超时; 末次不截断, 交由常规双向转发的自适应空闲超时兑底)。
+const TLS_FIRST_RESP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// [C3] 允许重放的 TLS ClientHello 最大缓冲 (64KB, 对齐上游 hikyaku maxReplayBuffer)。
+const MAX_TLS_REPLAY_BYTES: usize = 65536;
+
+/// [C3] 判断首包是否为完整、可安全重放的 TLS ClientHello 记录。
+/// 严格校验: 记录头 `len >= 9 && 0x16 && 0x03 x && buf[2] <= 0x04`、
+/// 记录长度收齐 (`5 + rec_len <= len` 且总长 `<= 64KB`)、HandshakeType=0x01。
+/// 仅对此类幂等握手做透明故障转移: 重放只会让源站开启新 TLS 握手,
+/// 绝不重复执行明文 HTTP POST 等有副作用的请求; 同时要求整条 ClientHello
+/// 记录已收齐, 保证源站必先回 ServerHello, 等首响应不会死锁。
+fn is_complete_tls_client_hello(buf: &[u8]) -> bool {
+    if buf.len() < 9 || buf.len() > MAX_TLS_REPLAY_BYTES {
+        return false;
+    }
+    // 记录头: ContentType=Handshake(0x16), 主版本 0x03, 次版本 <= 0x04;
+    // buf[5] = HandshakeType (ClientHello=0x01)。
+    if buf[0] != 0x16 || buf[1] != 0x03 || buf[2] > 0x04 || buf[5] != 0x01 {
+        return false;
+    }
+    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    5 + rec_len <= buf.len()
+}
+
 /// 建立经 Mirage 隧道的出站流 (domain 或裸 IP)。
 /// 建立经 Mirage 隧道的出站流 (domain 或裸 IP)，支持策略指定出口节点/地区优选组。
 /// 返回 `(隧道, 实际使用的 WarmPool, 策略出口标签)`，供上层绑定 active_fd_guard 与监控展示。
@@ -790,6 +818,67 @@ async fn relay_proxy(
         );
     }
 
+    // [C3] TLS ClientHello 透明故障转移: 首包为完整收齐的 TLS ClientHello
+    // (幂等握手) 且客户端尚未收到任何下行字节前, 若首条上游响应遇 IO 错误 /
+    // EOF / 静默超时 (前两次尝试以 8s 截断, 末次不截断), 且绝不是 close_notify
+    // 正常关闭 → 自动释放坏死半开隧道, 经 connect_tunnel 取新鲜隧道重放
+    // initial_payload (最多额外重放 2 次), 浏览器/App 完全无感知。
+    // 非 TLS 明文流 / 未收齐 ClientHello / close_notify / 服务端目标不可达
+    // (隧道本身健康) 绝不重放; 重放不重复计入 conn_up。
+    let mut tls_first_resp: Option<Vec<u8>> = None;
+    if is_complete_tls_client_hello(&initial_data) {
+        for attempt in 1..MAX_TLS_REPLAY_ATTEMPTS {
+            match tokio::time::timeout(TLS_FIRST_RESP_TIMEOUT, tun_reader.recv_data()).await {
+                Ok(Ok(data)) => {
+                    // 首响应到达: 隧道健康, 交由常规双向转发 (首响应字节先写回客户端)。
+                    tls_first_resp = Some(data);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    // close_notify = 对端正常关闭; 0x18 目标不可达 = 隧道健康、
+                    // 服务端路由问题 —— 两者绝不重放; 其余 IO 错误/EOF/解密失败
+                    // 视为半开隧道坏死, 落到下方重放。
+                    if crate::crypto::aead::is_close_notify(&e)
+                        || crate::crypto::aead::target_unreachable_reason(&e).is_some()
+                    {
+                        break;
+                    }
+                    warn!(
+                        "[TUN-TCP] TLS ClientHello failover: attempt {attempt} 首响应失败 ({e}), 换新隧道重放"
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        "[TUN-TCP] TLS ClientHello failover: attempt {attempt} 首响应静默超过 {:?}, 换新隧道重放",
+                        TLS_FIRST_RESP_TIMEOUT
+                    );
+                }
+            }
+            // 释放坏死半开隧道 (旧 reader/writer 随赋值 drop 关闭 socket),
+            // 取新鲜隧道重放首包 (connect_tunnel 已发目标头, 此处仅重放 ClientHello)。
+            match connect_tunnel(&stack, dst, direct_domain.clone(), target_node.as_deref()).await {
+                Ok((mut fresh_tunnel, fresh_pool, _)) => {
+                    if let Err(e) = fresh_tunnel.writer.send_data(&initial_data).await {
+                        warn!("[TUN-TCP] TLS failover 新鲜隧道重放失败: {e}");
+                        crate::monitor::record_conn_close(cid, 0, 0, "TLS Replay Failed");
+                        return;
+                    }
+                    active_fd = fresh_tunnel.get_raw_fd();
+                    active_pool = fresh_pool;
+                    tun_reader = fresh_tunnel.reader;
+                    tun_writer = fresh_tunnel.writer;
+                }
+                Err(e) => {
+                    warn!("[TUN-TCP] TLS failover 获取新鲜隧道失败: {e}");
+                    crate::monitor::record_conn_close(cid, 0, 0, "TLS Failover Failed");
+                    return;
+                }
+            }
+        }
+        // 末次尝试 (或重放用尽): 不再单独等首响应 (不截断慢源站),
+        // 直接交常规双向转发, 由其自适应空闲超时兜底。
+    }
+
     // 有裸 fd (物理 TCP 隧道) 时上行读错误意味着连接被异常截断, 直接 shutdown 传输写方向
     // (FIN) 告知对端截断; 无裸 fd (嵌套隧道) 无法 fd 级 shutdown, 仍走 close_notify。
     let has_physical_fd = active_fd.is_some();
@@ -863,6 +952,8 @@ async fn relay_proxy(
                         crate::tun::adaptive_idle::unix_now_secs(),
                         std::sync::atomic::Ordering::Relaxed,
                     );
+                    // [A1] 实际写入隧道数据: 刷新连接最后活跃时间戳 (看门狗活跃连接统计用)。
+                    crate::monitor::mark_conn_active(cid);
                     // 若在接收服务端响应后，客户端再次发起上行写入，计入一次新的请求复用 (Request Cycle)
                     if srv_flag_up.swap(false, std::sync::atomic::Ordering::Relaxed) {
                         req_counter_up.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -924,6 +1015,37 @@ async fn relay_proxy(
             false,
             None,
         );
+        // [C3] 故障转移探测阶段预取的首响应字节: 先写回客户端再进入常规转发
+        // (计入下行流量、触发 TTFB 统计与连接活跃标记; 写失败由后续
+        // recv_data_to 的同一写半程错误路径兜底 abort)。
+        if let Some(resp) = tls_first_resp {
+            if !resp.is_empty() {
+                let ttfb_ms = start_time.elapsed().as_millis() as u32;
+                crate::monitor::record_conn_timings(cid, 0, connect_ms, 0, ttfb_ms);
+                let _ = local_wr.write_all(&resp).await;
+                down_bytes += resp.len() as u64;
+                down_atomic.fetch_add(resp.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                last_act_down.store(
+                    crate::tun::adaptive_idle::unix_now_secs(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                crate::monitor::mark_conn_active(cid);
+                srv_flag_down.store(true, std::sync::atomic::Ordering::Relaxed);
+                // 首响应已到达 → 与循环内 down_bytes==0 分支同口径切换到
+                // 活跃传输空闲超时 (否则 down_bytes 已非 0, 该切换会被跳过)。
+                timeout_dur = crate::tun::adaptive_idle::compute_adaptive_timeout(
+                    effective_ip,
+                    dst_port,
+                    dom_ref,
+                    true,
+                    None,
+                );
+                timeout_dur = effective_idle_timeout(
+                    timeout_dur,
+                    is_im_flag_down.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
+        }
         loop {
             match tokio::time::timeout(timeout_dur, tun_reader.recv_data_to(&mut local_wr)).await {
                 Ok(Ok(Some(n))) => {
@@ -948,6 +1070,8 @@ async fn relay_proxy(
                         crate::tun::adaptive_idle::unix_now_secs(),
                         std::sync::atomic::Ordering::Relaxed,
                     );
+                    // [A1] 实际从隧道收到数据并写回客户端: 刷新连接最后活跃时间戳。
+                    crate::monitor::mark_conn_active(cid);
                     srv_flag_down.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(Ok(None)) => break, // 对端正常 close_notify
@@ -2413,5 +2537,86 @@ mod tests {
         assert_eq!(get_opt(libc::TCP_KEEPIDLE), 15);
         assert_eq!(get_opt(libc::TCP_KEEPINTVL), 5);
         assert_eq!(get_opt(libc::TCP_KEEPCNT), 3);
+    }
+}
+
+/// [C3] TLS ClientHello 透明故障转移校验纯函数单元测试。
+#[cfg(test)]
+mod tls_client_hello_tests {
+    use super::is_complete_tls_client_hello;
+
+    /// 构造一条完整合法的 TLS ClientHello 记录:
+    /// 记录头 (0x16 0x03 0x03 + 2B 长度) + 握手头 (0x01 + 3B 长度) + 载荷。
+    fn full_client_hello() -> Vec<u8> {
+        let mut buf = vec![0x16, 0x03, 0x03];
+        // 握手体: 1B 类型 + 3B 长度 + 8B 载荷 = 12B
+        let handshake_len: u16 = 12;
+        buf.extend_from_slice(&handshake_len.to_be_bytes());
+        buf.push(0x01); // HandshakeType = ClientHello
+        buf.extend_from_slice(&[0x00, 0x00, 0x08]); // 握手长度 8
+        buf.extend_from_slice(&[0xAA; 8]); // 载荷
+        buf
+    }
+
+    #[test]
+    fn complete_client_hello_is_accepted() {
+        assert!(
+            is_complete_tls_client_hello(&full_client_hello()),
+            "完整 ClientHello 必须判定为可重放"
+        );
+    }
+
+    #[test]
+    fn truncated_client_hello_is_rejected() {
+        let full = full_client_hello();
+        // 记录长度未收齐 (5 + rec_len > buf.len()) → 拒绝
+        let truncated = &full[..full.len() - 1];
+        assert!(
+            !is_complete_tls_client_hello(truncated),
+            "截断帧不得判定为完整"
+        );
+        // 过短 (不足 9B 记录头 + 握手头) → 拒绝
+        assert!(!is_complete_tls_client_hello(&full[..8]));
+    }
+
+    #[test]
+    fn non_tls_plaintext_is_rejected() {
+        // 明文 HTTP 请求, 首字节非 0x16 → 拒绝 (绝不重放有副作用的明文 POST)
+        assert!(!is_complete_tls_client_hello(b"POST /pay HTTP/1.1\r\n\r\n"));
+        assert!(!is_complete_tls_client_hello(
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        ));
+    }
+
+    #[test]
+    fn oversized_frame_is_rejected() {
+        // 总长超过 64KB 上限 → 拒绝 (防超大帧放大重放开销)
+        let mut big = full_client_hello();
+        big.resize(65537, 0x42);
+        assert!(
+            !is_complete_tls_client_hello(&big),
+            "超过 64KB 的帧不得判定为可重放"
+        );
+        // 恰好 64KB 且记录长度自洽 → 接受
+        let mut at_limit = full_client_hello();
+        at_limit.resize(65536, 0x42);
+        // 修正记录长度为 65536-5, 使 5+rec_len == buf.len()
+        let rec_len = (65536usize - 5) as u16;
+        at_limit[3..5].copy_from_slice(&rec_len.to_be_bytes());
+        assert!(
+            is_complete_tls_client_hello(&at_limit),
+            "恰好 64KB 且长度自洽应判定为可重放"
+        );
+    }
+
+    #[test]
+    fn wrong_handshake_type_or_version_is_rejected() {
+        let mut buf = full_client_hello();
+        buf[5] = 0x02; // ServerHello 而非 ClientHello
+        assert!(!is_complete_tls_client_hello(&buf));
+
+        let mut buf2 = full_client_hello();
+        buf2[0] = 0x17; // ApplicationData 而非 Handshake
+        assert!(!is_complete_tls_client_hello(&buf2));
     }
 }

@@ -227,6 +227,18 @@ impl Engine {
     /// `pool_size` 由调用方给定 (探测路径会压缩容量, 见 [`Engine::new_for_probe`])。
     /// udp_mux 仅**读**当前全局开关参与配置派生, 绝不在此写全局 (写全局的副作用在 `Engine::new`)。
     fn build(node: &NodeInfo, pool_size: usize) -> Result<Arc<Self>> {
+        Self::build_with_fake_ip(node, pool_size, None)
+    }
+
+    /// 无全局副作用的引擎构建 (可继承既有 [`FakeIpMapper`])。
+    /// `fake_ip = Some(inherited)` 时直接复用旧引擎的发号器与域名映射 ([A2] 热切换/
+    /// 保 TUN 重启不得丢失 Fake-IP, 否则在连映射反查失败、流量黑洞);
+    /// `None` 时新建 (冷启动/探测路径)。
+    fn build_with_fake_ip(
+        node: &NodeInfo,
+        pool_size: usize,
+        fake_ip: Option<Arc<FakeIpMapper>>,
+    ) -> Result<Arc<Self>> {
         let effective_udp_mux =
             resolve_effective_udp_mux(node.udp_mux, crate::proxy::udp_mux::udp_mux_enabled());
         let cfg = config::single_mirage_config(
@@ -240,10 +252,13 @@ impl Engine {
             effective_udp_mux,
         );
         let mgr = OutboundManager::new(&cfg).context("构建出站失败")?;
-        let fake_ip = FakeIpMapper::new(FAKE_IP_CIDR).context("初始化 fake-IP 失败")?;
+        let fake_ip = match fake_ip {
+            Some(inherited) => inherited,
+            None => Arc::new(FakeIpMapper::new(FAKE_IP_CIDR).context("初始化 fake-IP 失败")?),
+        };
         Ok(Arc::new(Self {
             outbounds: Arc::new(mgr),
-            fake_ip: Arc::new(fake_ip),
+            fake_ip,
             default_tag: node.tag.clone(),
             primary_node_uri: Some(node_signature(
                 &node.server,
@@ -275,9 +290,26 @@ impl Engine {
         Self::build(node, node.pool_size)
     }
 
+    /// 构造热切换候选引擎并继承旧引擎的 [`FakeIpMapper`] ([A2]): 热切换时既有
+    /// 域名 → Fake-IP 映射必须原样保留, 否则在连连接的反查会失败导致流量黑洞。
+    pub fn build_for_swap_with_fake_ip(
+        node: &NodeInfo,
+        fake_ip: Arc<FakeIpMapper>,
+    ) -> Result<Arc<Self>> {
+        Self::build_with_fake_ip(node, node.pool_size, Some(fake_ip))
+    }
+
     pub fn new(node: &NodeInfo) -> Result<Arc<Self>> {
         Self::apply_session_activation(node);
         Self::build(node, node.pool_size)
+    }
+
+    /// 构建新引擎并继承旧会话的 [`FakeIpMapper`] ([A2]): 用于外壳保 TUN 原地重启
+    /// (未先调 `stop()` 再次 `start()`) 路径 —— 旧 RunState 的 fake-IP 映射由新引擎
+    /// 接管; 直连 DNS 缓存与会话度量仍经 [`Self::apply_session_activation`] 重置。
+    pub fn new_with_fake_ip(node: &NodeInfo, fake_ip: Arc<FakeIpMapper>) -> Result<Arc<Self>> {
+        Self::apply_session_activation(node);
+        Self::build_with_fake_ip(node, node.pool_size, Some(fake_ip))
     }
 
     /// 构造用于测速/探活的独立 `Engine` ([CORE-04]): **无任何全局副作用**。
@@ -369,9 +401,11 @@ impl Engine {
     ///
     /// 两层判据:
     /// 1. 建连健康: PoolStats.consecutive_failures < 3 (建连失败累计);
-    /// 2. 卡死检测 (M2): 存在活跃**隧道**连接 (TCP/UDP/DNS 代理) 却连续
-    ///    [`TUNNEL_STALL_SEC`] 秒无隧道流量 → 服务器"半死"(连接在但吞包)。
-    ///    纯直连会话 (无隧道连接) 不受影响, 避免用户空闲时误判。
+    /// 2. 卡死检测 (M2/[A1]): 存在**活跃**隧道连接 (近 [`ACTIVE_TUNNEL_CONN_WINDOW_SEC`]
+    ///    秒内有 TUN 层实际收发) 却连续 [`TUNNEL_STALL_SEC`] 秒无隧道 AEAD 流量 →
+    ///    服务器"半死"(连接在但吞包)。纯直连会话 (无隧道连接) 不受影响;
+    ///    后台空闲超窗的 IM 长连接不计入活跃数, 不再误触发看门狗重启;
+    ///    近期有上行发包但下行 AEAD 连续静默超阈值时仍准确判为半死。
     pub fn is_healthy(&self) -> bool {
         let node = match self.outbounds.get(&self.default_tag) {
             Some(n) => n,
@@ -381,7 +415,7 @@ impl Engine {
             return false;
         }
         if tunnel_stalled(
-            crate::monitor::tunnel_conn_count(),
+            crate::monitor::active_tunnel_conn_count(ACTIVE_TUNNEL_CONN_WINDOW_SEC),
             crate::monitor::tunnel_stall_secs(),
             TUNNEL_STALL_SEC,
         ) {
@@ -856,6 +890,10 @@ impl Drop for Engine {
 /// 隧道卡死判定阈值: 活跃隧道连接存在但超过该秒数无隧道流量 → 不健康。
 pub const TUNNEL_STALL_SEC: u64 = 30;
 
+/// [A1] 活跃隧道连接统计窗口 (秒): 超过该秒数无 TUN 层实际收发 (后台空闲的
+/// IM 长连接) 的连接不计入卡死判定的「活跃连接数」, 防止看门狗误杀健康空闲连接。
+pub const ACTIVE_TUNNEL_CONN_WINDOW_SEC: u64 = 90;
+
 /// 卡死判据 (纯函数, 便于单测): 有活跃隧道连接 && 距上次隧道流量 ≥ threshold。
 pub fn tunnel_stalled(conns: usize, stall: Option<u64>, threshold: u64) -> bool {
     conns > 0 && stall.is_some_and(|s| s >= threshold)
@@ -1047,6 +1085,108 @@ mod probe_tests {
             survived,
             "new_for_probe 不得重置 monitor 会话 (连续 5 次尝试隧道活跃时间戳均被清零)"
         );
+    }
+}
+
+/// [A2] 回归: 热切换/保 TUN 重启继承既有 [`FakeIpMapper`] 时, 域名 → Fake-IP
+/// 映射与发号器进度必须原样保留 (丢失映射会让在连连接反查失败、流量黑洞)。
+#[cfg(test)]
+mod fake_ip_inherit_tests {
+    use super::*;
+
+    fn inherit_test_node(tag: &str) -> NodeInfo {
+        // 仅使用 RFC 5737 保留地址 (TEST-NET-3), 不涉及任何真实端点。
+        NodeInfo {
+            tag: tag.to_string(),
+            server: "203.0.113.1".to_string(),
+            server_port: 443,
+            password: "test".to_string(),
+            sni: "example.test".to_string(),
+            pool_size: 2,
+            pfs: false,
+            udp_mux: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn build_for_swap_with_fake_ip_preserves_mappings() {
+        let node = inherit_test_node("fakeip-swap-test");
+        let old = Engine::build_for_swap(&node).expect("旧引擎构建应成功");
+        let ip = old
+            .fake_ip_allocate("keep.example.test")
+            .expect("fake-IP 分配不应失败");
+        assert_eq!(
+            old.fake_ip_reverse(&IpAddr::V4(ip)).as_deref(),
+            Some("keep.example.test")
+        );
+
+        // 热切换候选引擎继承旧 mapper: 同一实例, 映射与反查原样保留。
+        let swapped = Engine::build_for_swap_with_fake_ip(&node, Arc::clone(&old.fake_ip))
+            .expect("继承 fake-IP 的热切换引擎构建应成功");
+        assert!(
+            Arc::ptr_eq(&swapped.fake_ip, &old.fake_ip),
+            "build_for_swap_with_fake_ip 必须复用同一 FakeIpMapper 实例"
+        );
+        assert_eq!(
+            swapped.fake_ip_reverse(&IpAddr::V4(ip)).as_deref(),
+            Some("keep.example.test"),
+            "热切换不得丢失既有 Fake-IP 域名映射"
+        );
+        // 发号器进度也继承: 新域名继续向后发号, 不回退到已占用槽位。
+        let ip2 = swapped
+            .fake_ip_allocate("next.example.test")
+            .expect("fake-IP 分配不应失败");
+        assert_ne!(ip2, ip);
+        assert_eq!(
+            swapped.fake_ip_reverse(&IpAddr::V4(ip2)).as_deref(),
+            Some("next.example.test")
+        );
+
+        swapped.shutdown();
+        old.shutdown();
+    }
+
+    #[tokio::test]
+    async fn new_with_fake_ip_preserves_mappings_and_resets_session() {
+        let node = inherit_test_node("fakeip-new-test");
+        let old = Engine::build_for_swap(&node).expect("旧引擎构建应成功");
+        let ip = old
+            .fake_ip_allocate("keep-new.example.test")
+            .expect("fake-IP 分配不应失败");
+
+        // 预写一条直连 DNS 缓存 (全局缓存可能被并发测试清空, 消失则重写重试)。
+        let domain = "keep-new-cache.example.test";
+        let cached = std::net::Ipv4Addr::new(203, 0, 113, 3);
+        let mut present = false;
+        for _ in 0..10 {
+            crate::tun::dns::insert_direct_cache(domain.to_string(), cached, true);
+            if crate::tun::dns::direct_dns_lookup(domain).is_some() {
+                present = true;
+                break;
+            }
+        }
+        assert!(present, "直连 DNS 缓存条目写入失败");
+
+        // 保 TUN 原地重启路径: 继承旧 fake_ip 构建新引擎。
+        let fresh = Engine::new_with_fake_ip(&node, Arc::clone(&old.fake_ip))
+            .expect("继承 fake-IP 的新引擎构建应成功");
+        assert!(
+            Arc::ptr_eq(&fresh.fake_ip, &old.fake_ip),
+            "new_with_fake_ip 必须复用同一 FakeIpMapper 实例"
+        );
+        assert_eq!(
+            fresh.fake_ip_reverse(&IpAddr::V4(ip)).as_deref(),
+            Some("keep-new.example.test"),
+            "保 TUN 重启不得丢失既有 Fake-IP 域名映射"
+        );
+        // apply_session_activation 副作用: 直连 DNS 缓存已清空 (monitor 会话同时重置)。
+        assert!(
+            crate::tun::dns::direct_dns_lookup(domain).is_none(),
+            "new_with_fake_ip 仍须经 apply_session_activation 清空直连 DNS 缓存"
+        );
+
+        fresh.shutdown();
+        old.shutdown();
     }
 }
 

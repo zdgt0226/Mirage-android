@@ -260,13 +260,22 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_start(
 ) -> jint {
     jni_boundary!(-1, {
         init_logging();
-        {
-            let has_runtime = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-            if STARTED.load(Ordering::SeqCst) && has_runtime {
-                // 幂等: 已在跑, 返回 0 (Kotlin 应先 stop)
-                return 0;
-            }
-        }
+        // [A2] 外壳保 TUN 原地重启 (未先调 stop() 再次 start()): RUNTIME 中存在旧
+        // RunState 时, 递增看门狗代次使旧看门狗退出, 接管旧引擎的 FakeIpMapper (保留既有
+        // 域名 → Fake-IP 映射, 防止在连连接反查失败黑洞), 再安全停止旧栈 —— TunStack::stop
+        // 仅终止后台协程/关闭 dup fd 并重置 monitor 与直连 DNS 缓存, **不清空** Fake-IP 映射。
+        // 正常冷启动/断开后重连 (RUNTIME 为 None) → None, 仍走原有 Engine::new 路径。
+        let old_state = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let inherited_fake_ip = if let Some(old_state) = old_state {
+            WATCHDOG_GEN.fetch_add(1, Ordering::SeqCst);
+            let fake_ip = old_state.stack.engine().fake_ip.clone();
+            old_state.stack.stop();
+            drop(old_state);
+            tracing::info!("MirageCore 保 TUN 原地重启: 接管旧引擎 Fake-IP 映射, 旧栈已安全停止");
+            Some(fake_ip)
+        } else {
+            None
+        };
         // 会话统计与直连 DNS 缓存的重置由同一函数内的 Engine::new 完成, 此处不再重复调用
         STARTED.store(true, Ordering::SeqCst);
 
@@ -460,8 +469,13 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_start(
 
         let rt2 = rt.clone();
         let result = rt2.block_on(async move {
-            // Engine::new + TunStack::start 都在 runtime 内执行
-            let engine = match Engine::new(&node) {
+            // Engine 构建 + TunStack::start 都在 runtime 内执行。
+            // [A2] 保 TUN 原地重启路径继承旧 FakeIpMapper; 冷启动/重连新建。
+            let engine = match inherited_fake_ip {
+                Some(fake_ip) => Engine::new_with_fake_ip(&node, fake_ip),
+                None => Engine::new(&node),
+            };
+            let engine = match engine {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::error!("引擎初始化失败: {e}");
@@ -864,7 +878,11 @@ fn switch_engine_to(stack: &Arc<TunStack>, uri: &str) -> Result<(), String> {
     // jni_boundary! 捕获不到, 表现为看门狗静默死亡。Engine::new 本身是同步的,
     // 它只要求处于 runtime 上下文中, 而这里已经满足。
     // 无副作用构造新引擎: 避免旧会话的切换在校验前先重置新会话的监控/DNS/udp_mux。
-    let new_engine = Engine::build_for_swap(&node).map_err(|e| e.to_string())?;
+    // [A2] 继承当前引擎的 FakeIpMapper: 热切换时既有域名 → Fake-IP 映射必须原样保留,
+    // 否则在连连接的反查失败、流量被黑洞。
+    let new_engine =
+        Engine::build_for_swap_with_fake_ip(&node, Arc::clone(&stack.engine().fake_ip))
+            .map_err(|e| e.to_string())?;
     // [JNI-02] 串行锁 + 会话存活复查: 仅当 RUNTIME 当前栈仍是本看门狗持有的同一个
     // Arc 时才应用会话激活并热切换; swap_engine 成功后才更新 CURRENT_NODE_URI。
     let _swap_guard = ENGINE_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1083,8 +1101,13 @@ pub extern "system" fn Java_com_mirage_android_core_MirageNative_setNode(
         };
 
         let node_for_build = node.clone();
+        let inherited_fake_ip = Arc::clone(&stack.engine().fake_ip);
         let result = rt.block_on(async move {
-            mirage_core::engine::Engine::build_for_swap(&node_for_build).map_err(|e| e.to_string())
+            mirage_core::engine::Engine::build_for_swap_with_fake_ip(
+                &node_for_build,
+                inherited_fake_ip,
+            )
+            .map_err(|e| e.to_string())
         });
         // [JNI-02] 串行锁: 与看门狗 switch_engine_to 互斥, 保证"激活 + 热切换 + URI 更新"原子。
         let _swap_guard = ENGINE_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());

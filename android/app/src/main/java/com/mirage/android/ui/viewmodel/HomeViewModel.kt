@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -71,10 +72,19 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             if (nodeRepo.isAutoSelect.value && nodes.size > 1) {
                 autoSelectJob = viewModelScope.launch {
                     try {
-                        val best = nodeRepo.testAllNodes()
+                        // 连接前优选总预算封顶: testAllNodes 对全表逐个测活, 死节点
+                        // 多时可空等数分钟; 10s 到期后改从已测出有效延迟的节点里
+                        // 挑最快者, 一个都没有则沿用当前选中节点立即发起连接。
+                        val best = withTimeoutOrNull(AUTO_SELECT_BUDGET_MS) { nodeRepo.testAllNodes() }
+                        val fallbackIdx = nodeRepo.nodes.value
+                            .mapIndexed { idx, n -> idx to (n.latencyMs ?: -1L) }
+                            .filter { it.second >= 0L }
+                            .minByOrNull { it.second }
+                            ?.first
                         // 二次校验：测速期间若用户关闭了「自动优选」，绝不覆写选定节点。
-                        if (isActive && nodeRepo.isAutoSelect.value && best != null) {
-                            nodeRepo.setSelected(best)
+                        val target = best ?: fallbackIdx
+                        if (isActive && nodeRepo.isAutoSelect.value && target != null) {
+                            nodeRepo.setSelected(target)
                         }
                         if (isActive) {
                             onProceedConnect()
@@ -101,5 +111,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun checkCurrentState() {
         vpnRepo.checkCurrentState()
+    }
+
+    companion object {
+        /** 连接前自动优选的总预算 (毫秒): 到期未完成则取已测最快节点或立即连接。 */
+        private const val AUTO_SELECT_BUDGET_MS = 10_000L
     }
 }

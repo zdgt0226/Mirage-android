@@ -347,8 +347,13 @@ class NodeRepository(private val context: Context) {
 
     /**
      * 执行底层连接测试。
+     *
+     * TCP 分支的 `InetSocketAddress(node.server, port)` 构造会同步做 DNS 解析:
+     * DNS 不可达时可挂起数十秒, 占死 Semaphore(4) 名额拖垮整批测速。
+     * 故对 TCP 分支以 [TCP_PROBE_TIMEOUT_MS] 硬性封顶, 超时/异常时安全关闭
+     * socket 并返回 -1L (不可达)。
      */
-    private fun doTest(node: Node, method: String): Long {
+    private suspend fun doTest(node: Node, method: String): Long {
         return try {
             when (method) {
                 // 真实路径: 走内核, 完整跑一遍伪装 TLS 握手 + 认证 + TIME_SYNC。
@@ -359,12 +364,14 @@ class NodeRepository(private val context: Context) {
                 // 只做 TCP 三次握手。保留它是因为它快且不消耗服务端握手配额,
                 // 适合在几十个节点里先粗筛掉完全不可达的; 但它**测不出协议故障**。
                 else -> {
-                    Socket().use { sock ->
-                        val t0 = System.currentTimeMillis()
-                        val port = node.port.toIntOrNull() ?: 443
-                        sock.connect(InetSocketAddress(node.server, port), 4000)
-                        System.currentTimeMillis() - t0
-                    }
+                    withTimeoutOrNull(TCP_PROBE_TIMEOUT_MS) {
+                        Socket().use { sock ->
+                            val t0 = System.currentTimeMillis()
+                            val port = node.port.toIntOrNull() ?: 443
+                            sock.connect(InetSocketAddress(node.server, port), 4000)
+                            System.currentTimeMillis() - t0
+                        }
+                    } ?: -1L
                 }
             }
         } catch (e: Exception) {
@@ -422,6 +429,12 @@ class NodeRepository(private val context: Context) {
 
         /** 只做 TCP 三次握手。快, 但测不出协议故障。 */
         const val METHOD_TCP = "tcp"
+
+        /**
+         * TCP 测活分支的总超时 (毫秒): 覆盖同步 DNS 解析 + 4s connect 上限。
+         * 超过即判 -1L, 防止 DNS 黑洞挂死占住并发名额。
+         */
+        private const val TCP_PROBE_TIMEOUT_MS = 6_000L
 
         const val DEFAULT_TEST_METHOD = METHOD_CONNECT
 

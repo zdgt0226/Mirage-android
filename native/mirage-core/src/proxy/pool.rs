@@ -67,14 +67,29 @@ impl std::fmt::Display for AuthFailure {
 
 impl std::error::Error for AuthFailure {}
 
-pub const AUTH_PAUSE_DURATION: Duration = Duration::from_secs(300); // 5 minutes
+pub const AUTH_PAUSE_DURATION: Duration = Duration::from_secs(90); // [A4] 5 分钟 → 90s, 配合低频自愈探针去死锁
 pub const AUTH_FAILURES_THRESHOLD: u32 = 5;
+/// [A4] 熔断期低频自愈探针门控间隔: 暂停期间每 30s 放行 1 次单并发 on-demand 探测,
+/// 成功即解除熔断, 避免错误凭据被高频捶打的同时不会把冷池锁死到超时。
+pub const AUTH_PAUSE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// [C1] 空闲停建闸口: 池内连续 [`POOL_IDLE_PAUSE_SECS`] 无任何 `get()` 流量
+/// (息屏/夜间闲置) 时暂停后台 builder 预热, 避免整晚每 25s 轮换握手耗电;
+/// `get()` 到达即刷新 `last_active_ms` 并 `demand_notify` 唤醒 builder 恢复补货。
+pub const POOL_IDLE_PAUSE_SECS: u64 = 900;
+/// [C1] 低流量窗口 gets 阈值 (N-1): 5s 窗口内 `total_gets < 此值` 且无等待
+/// → 视为低流量, `decide_new_target` 的 floor 降为 [`LOW_TRAFFIC_FLOOR`]。
+const LOW_TRAFFIC_GETS: u64 = 4;
+/// [C1] 低流量档 floor (N-1): 少养 idle 隧道 (每条都是周期性握手 + 内存),
+/// 有流量/突发时再抬回原有弹性 floor 防突发 wait-build 卡顿。
+const LOW_TRAFFIC_FLOOR: usize = 2;
 
 /// 认证失败暂停状态跟踪器 (可注入时间进行纯逻辑测试)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthPauseTracker {
     pub consecutive_auth_failures: u32,
     pub paused_at: Option<Instant>,
+    /// [A4] 最近一次自愈探针的放行/失败时刻 (仅熔断期有意义)。
+    last_probe_at: Option<Instant>,
 }
 
 impl Default for AuthPauseTracker {
@@ -88,6 +103,7 @@ impl AuthPauseTracker {
         Self {
             consecutive_auth_failures: 0,
             paused_at: None,
+            last_probe_at: None,
         }
     }
 
@@ -111,22 +127,25 @@ impl AuthPauseTracker {
     /// 记录成功建连：清零计数并解除暂停。若此前处于暂停中，返回 true。
     pub fn record_success(&mut self) -> bool {
         self.consecutive_auth_failures = 0;
+        self.last_probe_at = None;
         self.paused_at.take().is_some()
     }
 
     /// purge_idle 触发：清零计数并解除暂停。若此前处于暂停中，返回 true。
     pub fn purge(&mut self) -> bool {
         self.consecutive_auth_failures = 0;
+        self.last_probe_at = None;
         self.paused_at.take().is_some()
     }
 
-    /// 检查并推进暂停状态。若暂停已满 5 分钟则自动解除并清零计数。
+    /// 检查并推进暂停状态。若暂停已满 [`AUTH_PAUSE_DURATION`] 则自动解除并清零计数。
     /// 返回 `(is_paused, just_expired)`。
     pub fn check_paused(&mut self, now: Instant) -> (bool, bool) {
         if let Some(t) = self.paused_at {
             if now.saturating_duration_since(t) >= AUTH_PAUSE_DURATION {
                 self.paused_at = None;
                 self.consecutive_auth_failures = 0;
+                self.last_probe_at = None;
                 (false, true)
             } else {
                 (true, false)
@@ -143,6 +162,28 @@ impl AuthPauseTracker {
         } else {
             false
         }
+    }
+
+    /// [A4] 熔断期低频自愈探针门控: 暂停期间每 [`AUTH_PAUSE_PROBE_INTERVAL`] (30s)
+    /// 至多放行 1 次 on-demand 探测; 放行时即记录本次探针时刻 (并发调用被门控
+    /// 天然串行化, 保证「单并发」)。未暂停 / 窗口内已探测过 → false。
+    pub fn should_allow_probe(&mut self, now: Instant) -> bool {
+        if !self.is_paused(now) {
+            return false;
+        }
+        match self.last_probe_at {
+            Some(t) if now.saturating_duration_since(t) < AUTH_PAUSE_PROBE_INTERVAL => false,
+            _ => {
+                self.last_probe_at = Some(now);
+                true
+            }
+        }
+    }
+
+    /// [A4] 记录一次探测失败完成时刻: 下一次探测自该时刻起再等满一个门控间隔
+    /// (探测成功走 [`Self::record_success`] 直接解除熔断, 无需记录)。
+    pub fn record_probe_failure(&mut self, now: Instant) {
+        self.last_probe_at = Some(now);
     }
 }
 
@@ -229,7 +270,7 @@ impl PoolStats {
         // 仅认证类失败且本池从未成功过 (冷池) 才计入 auth_tracker:
         // 已验证凭据的活池偶发解密失败多为 5G 分段/丢包触发服务端回落伪装站,
         // 走普通失败路径 (递增 consecutive_failures → 普通退避 + 需求唤醒),
-        // 绝不冻结补池 5 分钟。
+        // 绝不冻结补池 ([A4]: 熔断已收敛至 90s + 30s 自愈探针)。
         let just_paused = if is_auth && !self.has_ever_succeeded {
             self.auth_tracker.record_auth_failure(Instant::now())
         } else {
@@ -308,7 +349,11 @@ impl PoolMetrics {
 /// alpha.10 之前是 2, 实测浏览器 YouTube 突发经常 6 并发, 66% wait.
 /// 提到 10 = 常见浏览器并发上限, 突发时立刻各分 1 条 tunnel 无 wait.
 ///
-/// 反馈式 target 决策: 维持用户配置的 pool_size 预热容量。
+/// [C1] 起 floor 不再写死 `(max_size/2).max(2)`: 低流量/空闲周期
+/// (`wait_events == 0 && total_gets < 4`) 动态降到 [`LOW_TRAFFIC_FLOOR`],
+/// 允许 idle 隧道逐周期缩容 (每周期 -1) 降低整晚握手耗电;
+/// 活跃流量/突发 (有等待或 `total_gets >= 4`) 保持原有弹性 floor,
+/// `wait_ratio > 0.2` 高水位立即抬升逻辑不变。
 pub(crate) fn decide_new_target(
     cur_target: usize,
     wait_events: u64,
@@ -321,7 +366,13 @@ pub(crate) fn decide_new_target(
     } else {
         wait_events as f64 / total_gets as f64
     };
-    let floor = (max_size / 2).max(2).min(max_size);
+    // [C1] 动态 floor: 低流量/空闲 → 2 (pool_size 不足时自动降为 max_size,
+    // 避免池子永远缩不动); 活跃流量/突发 → 原有弹性 floor。
+    let floor = if wait_events == 0 && total_gets < LOW_TRAFFIC_GETS {
+        LOW_TRAFFIC_FLOOR.min(max_size)
+    } else {
+        (max_size / 2).max(2).min(max_size)
+    };
 
     if wait_ratio > 0.2 && cur_target < max_size {
         let increment = (cur_target / 5).max(1);
@@ -331,6 +382,14 @@ pub(crate) fn decide_new_target(
     } else {
         cur_target.max(floor).min(max_size)
     }
+}
+
+/// [C1] 停建判定 (纯函数, 便于单测): 距最近一次 `get()` 活跃达到
+/// [`POOL_IDLE_PAUSE_SECS`] 返回 true, builder 进入停建态
+/// (只监听 shutdown/demand 唤醒与 5s 低频复查, 不发起新握手)。
+/// `last_active_ms` / `now_ms` 均为相对 `WarmPool::created_at` 的毫秒数。
+pub(crate) fn is_pool_idle_paused(last_active_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_active_ms) >= POOL_IDLE_PAUSE_SECS.saturating_mul(1_000)
 }
 
 #[cfg(test)]
@@ -380,7 +439,7 @@ mod stale_handle_tests {
     }
 
     /// 冷池 (从未成功过) vs 活池 (凭据已验证) 的认证暂停语义:
-    /// 冷池连续 5 次认证失败仍触发 5 分钟 auth_pause (保留错误凭据保护);
+    /// 冷池连续 5 次认证失败仍触发 90s auth_pause (保留错误凭据保护);
     /// 活池一次成功建连后, 偶发的 TIME_SYNC 解密失败 (5G 分段/丢包触发
     /// 服务端回落伪装站所致) 绝不计入 auth 暂停, 只走普通失败退避。
     #[test]
@@ -412,8 +471,54 @@ mod feedback_tests {
 
     #[test]
     fn idle_at_floor_stays() {
-        assert_eq!(decide_new_target(16, 0, 0, 0, 32), 16);
+        // [C1] 动态 floor: 低流量空闲 (gets=0 < 4 且无等待) 时 floor 降为 2,
+        // 高 target 逐周期 -1 向 floor=2 缩容 (原 max_size/2=16 floor 下会保持 16)。
+        assert_eq!(decide_new_target(16, 0, 0, 0, 32), 15);
+        // 已到 floor=2: 不再缩。
         assert_eq!(decide_new_target(2, 0, 0, 0, 4), 2);
+    }
+
+    /// [C1] 低流量缩容: 窗口内 gets < 4 且无等待 → floor=2,
+    /// 可缩穿原有 max_size/2 弹性 floor, 减少 idle 隧道整晚握手耗电。
+    #[test]
+    fn low_traffic_shrinks_to_low_floor() {
+        assert_eq!(decide_new_target(10, 0, 0, 0, 50), 9);
+        assert_eq!(decide_new_target(3, 0, 0, 0, 50), 2);
+        assert_eq!(decide_new_target(2, 0, 0, 0, 50), 2, "已到 floor=2 不再缩");
+        // pool_size 不足: floor 自动降为 max_size, 避免池子永远缩不动。
+        assert_eq!(decide_new_target(2, 0, 0, 0, 1), 1);
+    }
+
+    /// [C1] 活跃流量/突发: gets >= 4 或有等待 → 非低流量,
+    /// 保持原有弹性 floor 与 wait_ratio > 0.2 高水位立即抬升。
+    #[test]
+    fn active_traffic_keeps_elastic_floor_and_high_water() {
+        // 高水位保护不变: wait_ratio > 0.2 立即向 max_size 抬升。
+        assert_eq!(decide_new_target(40, 10, 20, 0, 50), 48);
+        // 活跃流量无等待: 只缩到原有 floor=(max_size/2).max(2)=25, 不降到 2。
+        assert_eq!(decide_new_target(30, 0, 10, 5, 50), 29);
+        assert_eq!(
+            decide_new_target(25, 0, 10, 5, 50),
+            25,
+            "已到原有 floor=25 不再缩"
+        );
+    }
+
+    /// [C1] 停建闸口纯函数: 距活跃 >= 900s 停建; 刷新活跃后立即恢复。
+    #[test]
+    fn idle_pause_gate_threshold() {
+        assert!(!is_pool_idle_paused(0, 899_999), "差 1s 到阈值不应停建");
+        assert!(is_pool_idle_paused(0, 900_000), "满 900s 应停建");
+        assert!(is_pool_idle_paused(1_000, 901_000));
+        // 刷新活跃即解除停建 (get() 把 last_active 刷到当前时刻的语义):
+        let now = 900_000;
+        assert!(is_pool_idle_paused(0, now), "刷新前应处于停建态");
+        assert!(
+            !is_pool_idle_paused(now, now),
+            "把活跃刷到当前时刻后应立即解除停建"
+        );
+        // 时间戳回绕/溢出保护: saturating_sub 不得下溢 panic。
+        assert!(!is_pool_idle_paused(u64::MAX, 0));
     }
 
     #[test]
@@ -523,17 +628,17 @@ mod feedback_tests {
         let (paused, _) = tracker.check_paused(t0);
         assert!(paused);
 
-        // 4 分钟时仍处于暂停
-        let t_4m = t0 + Duration::from_secs(240);
-        assert!(tracker.is_paused(t_4m));
-        let (paused, expired) = tracker.check_paused(t_4m);
+        // [A4] 89s 时仍处于暂停 (熔断已收敛至 90s)
+        let t_89s = t0 + Duration::from_secs(89);
+        assert!(tracker.is_paused(t_89s));
+        let (paused, expired) = tracker.check_paused(t_89s);
         assert!(paused);
         assert!(!expired);
 
-        // 5 分钟超时: 自动恢复并清零计数
-        let t_5m = t0 + Duration::from_secs(300);
-        assert!(!tracker.is_paused(t_5m));
-        let (paused, expired) = tracker.check_paused(t_5m);
+        // [A4] 90s 到期: 自动恢复并清零计数
+        let t_90s = t0 + Duration::from_secs(90);
+        assert!(!tracker.is_paused(t_90s));
+        let (paused, expired) = tracker.check_paused(t_90s);
         assert!(!paused);
         assert!(expired);
         assert_eq!(tracker.consecutive_auth_failures, 0);
@@ -566,6 +671,84 @@ mod feedback_tests {
         assert!(!tracker.record_auth_failure(t0));
         assert_eq!(tracker.consecutive_auth_failures, 1);
         assert!(!tracker.is_paused(t0));
+    }
+
+    /// [A4] 熔断期低频自愈探针门控: 30s 放行与防抖、探测失败刷新时刻、
+    /// 探测成功 (record_success) 立即解除熔断、未暂停/到期后不再放行。
+    #[test]
+    fn test_auth_pause_probe_gate() {
+        let mut tracker = AuthPauseTracker::new();
+        let t0 = Instant::now();
+
+        // 未暂停: 探针门控不放行 (无需探测)
+        assert!(!tracker.should_allow_probe(t0));
+
+        // 触发熔断 (冷池 5 次认证失败)
+        for _ in 0..5 {
+            tracker.record_auth_failure(t0);
+        }
+        assert!(tracker.is_paused(t0));
+
+        // 熔断期首次探测: 放行, 并记录探针时刻
+        assert!(tracker.should_allow_probe(t0));
+        // 防抖: 29s 后 (窗口内) 不再放行
+        assert!(
+            !tracker.should_allow_probe(t0 + Duration::from_secs(29)),
+            "30s 窗口内的重复探测必须被防抖"
+        );
+        // 距上次探针满 30s: 再次放行
+        let t30 = t0 + Duration::from_secs(30);
+        assert!(tracker.should_allow_probe(t30));
+
+        // 探测失败: 刷新 last_probe_at → 自失败时刻起再等满 30s
+        tracker.record_probe_failure(t30);
+        assert!(
+            !tracker.should_allow_probe(t30 + Duration::from_secs(29)),
+            "探测失败后 30s 内不得再次放行"
+        );
+        let t60 = t30 + Duration::from_secs(30);
+        assert!(tracker.should_allow_probe(t60));
+
+        // 探测成功: record_success 立即解除熔断, 门控随之关闭 (不再处于暂停)
+        assert!(tracker.record_success());
+        assert!(!tracker.is_paused(t60));
+        assert!(
+            !tracker.should_allow_probe(t60),
+            "解除熔断后探针门控不应再放行"
+        );
+
+        // 到期恢复路径: 90s 到期后 check_paused 解除, 门控同样不再放行
+        let mut tracker2 = AuthPauseTracker::new();
+        for _ in 0..5 {
+            tracker2.record_auth_failure(t0);
+        }
+        assert!(tracker2.should_allow_probe(t0));
+        let t90 = t0 + Duration::from_secs(90);
+        let (paused, expired) = tracker2.check_paused(t90);
+        assert!(!paused && expired, "90s 到期必须自动解除熔断");
+        assert!(
+            !tracker2.should_allow_probe(t90),
+            "熔断解除后探针门控不应再放行"
+        );
+    }
+
+    /// [A3] 控制帧超时 (TIME_SYNC / CIPHER_ACK) 必须始终落在 8s..=12s (基准 10s ± 2s 抖动),
+    /// 且带随机抖动 (消除固定放弃超时指纹)。
+    #[test]
+    fn control_frame_timeout_within_8_to_12s_with_jitter() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let d = control_frame_timeout();
+            assert!(
+                d >= Duration::from_secs(8) && d <= Duration::from_secs(12),
+                "控制帧超时超出 8s..=12s 范围: {d:?}"
+            );
+            seen.insert(d);
+        }
+        assert!(
+            seen.len() > 1,
+            "控制帧超时必须带随机抖动 (1000 次采样均为同一值)"
+        );
     }
 
     #[test]
@@ -640,6 +823,20 @@ fn cfg_server_key(cfg: &PoolConfig) -> String {
     crate::net_util::join_host_port(&cfg.server_host, cfg.server_port)
 }
 
+// ── [A3] 加密控制帧超时 (TIME_SYNC / CIPHER_ACK), 对齐上游 v0.18.0 ──────────
+// 原 3s 是 v0.4 兼容 v0.3 服务端快速降级的历史遗留 (v0.15 起已 fail-closed),
+// 在移动网 4G/5G 切换 + 2~3 次 TCP RTO + 高 RTT 下极易误杀, 且短于服务端 tail
+// 等待预算。中心 10s 覆盖 3 次连续 RTO (1+2+4=7s) 与移动网峰值抖动;
+// ±2s 抖动 (8_000..=12_000ms) 消除固定放弃超时指纹。
+const CONTROL_FRAME_TIMEOUT_MIN_MS: u64 = 8_000;
+const CONTROL_FRAME_TIMEOUT_JITTER_MS: u64 = 4_000; // 8_000..=12_000ms, 基准 10s
+
+fn control_frame_timeout() -> Duration {
+    Duration::from_millis(
+        CONTROL_FRAME_TIMEOUT_MIN_MS + fastrand::u64(0..=CONTROL_FRAME_TIMEOUT_JITTER_MS),
+    )
+}
+
 /// 控制帧接收错误 (TIME_SYNC / CIPHER_ACK): 区分超时、reader 错误与协议格式错误,
 /// 让调用方保留各自的诊断与 `AuthFailure` 分类语义。
 #[derive(Debug)]
@@ -680,30 +877,44 @@ async fn recv_exact_control_frame<R: AsyncReadExt + Unpin>(
     Ok(buf)
 }
 
-/// 处理接收到的 TIME_SYNC 帧数据, 返回是否启用 cipher agility (bool)。
+/// 处理接收到的 TIME_SYNC 帧数据, 返回按 proto_ver 分派的控制阶段模式。
 /// 允许调用方控制是否写入 `TIME_OFFSET`: 临时探针引擎 (`Engine::new_for_probe`)
 /// 传 `false`, 避免测速节点的时间帧覆盖当前活跃主连接池的时间偏移。
 #[cfg(test)]
 pub(crate) fn process_time_sync_frame_opt(
     data: &[u8],
     update_time_offset: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<TimeSyncMode> {
     process_time_sync_frame_opt_for(data, update_time_offset, None)
+}
+
+/// TIME_SYNC `proto_ver` 分派出的控制阶段模式 (对齐上游 v0.19.0)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimeSyncMode {
+    /// `0x01`: 无协商, 首帧直进业务 (老/默认)。
+    Legacy,
+    /// `0x02`: 旧 cipher_agility 协商 (CIPHER_NEGO / CIPHER_ACK)。
+    CipherAgility,
+    /// `>= 0x03`: Class 1 统一能力协商 (CAP_REQ / CAP_ACK, 见 crypto::cap)。
+    Cap,
 }
 
 /// 同 [`process_time_sync_frame_opt`], 但把 offset 写入**指定服务器**的每服务器分区
 /// (`server_key` = host:port; None = 全局 TIME_OFFSET, 保留给单测)。
+/// 非法长度 / type / proto_ver (含 0x00) → Err (fail-closed, 不静默回落)。
 pub(crate) fn process_time_sync_frame_opt_for(
     data: &[u8],
     update_time_offset: bool,
     server_key: Option<&str>,
-) -> anyhow::Result<bool> {
-    if data.len() == 10
-        && data[0] == 0x01
-        && (data[1] == crate::crypto::cipher::PROTO_VER_LEGACY
-            || data[1] == crate::crypto::cipher::PROTO_VER_AGILITY)
-    {
-        let server_agility = data[1] == crate::crypto::cipher::PROTO_VER_AGILITY;
+) -> anyhow::Result<TimeSyncMode> {
+    if data.len() == 10 && data[0] == 0x01 && data[1] != 0x00 {
+        // 新客户端无条件支持 0x01 / 0x02 / >= 0x03 (零断代向后兼容)。
+        let mode = match data[1] {
+            crate::crypto::cipher::PROTO_VER_LEGACY => TimeSyncMode::Legacy,
+            crate::crypto::cipher::PROTO_VER_AGILITY => TimeSyncMode::CipherAgility,
+            v if v >= crate::crypto::cap::PROTO_VER_CAP => TimeSyncMode::Cap,
+            _ => anyhow::bail!("TIME_SYNC 非法 proto_ver: {:#04x}", data[1]),
+        };
         if update_time_offset {
             let server_time = u64::from_be_bytes(data[2..10].try_into().unwrap());
             match server_key {
@@ -711,7 +922,7 @@ pub(crate) fn process_time_sync_frame_opt_for(
                 None => crate::time_sync::set_offset_from_server_time(server_time),
             }
         }
-        Ok(server_agility)
+        Ok(mode)
     } else {
         tracing::warn!(
             "TIME_SYNC: unexpected frame (len={}, type={:?})",
@@ -724,6 +935,158 @@ pub(crate) fn process_time_sync_frame_opt_for(
             data.first()
         ))
         .into())
+    }
+}
+
+/// Class 1 统一能力协商 (客户端, proto_ver >= 0x03): 构造 client_caps + TLVs → 发 CAP_REQ →
+/// 流式读 CAP_ACK (记录边界无关) → 校验 agreed 子集 → 按确定性顺序切状态。返回协商出的
+/// `max_age_sec` (IDLE_HINT 未命中或 ACK 无 reap TLV 时为 None)。任何 fail-closed 点
+/// (非法哨兵/版本、超长 TLV、截断、agreed 非子集、rekey 失败) 均报错, 调用方中止建连。
+async fn negotiate_cap<R: AsyncReadExt + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    reader: &mut CryptoReader<R>,
+    writer: &mut CryptoWriter<W>,
+) -> Result<Option<u64>> {
+    use crate::crypto::cap;
+
+    // 1. client_caps: AES 需本机硬件加速; tls_padding (收端恒剥零 + 发端支持动态开启) 与
+    //    IDLE_HINT 无条件置位。未知能力位不会被服务端认可 (交集铁律)。
+    let mut client_caps = cap::CAP_TLS_PADDING | cap::CAP_IDLE_HINT;
+    if crate::crypto::cipher::local_supports_aes() {
+        client_caps |= cap::CAP_AES256GCM;
+    }
+    // 2. TLVs: 期望 reap 60s (与服务端旧 first_chunk deadline 对齐; Android 内核无
+    //    low_end/low_memory 分档); CLIENT_VERSION = 内核 crate 版本 (仅排障展示用)。
+    let mut tlvs: Vec<(u8, Vec<u8>)> = vec![
+        (
+            cap::TLV_IDLE_REAP_SECS,
+            cap::DEFAULT_IDLE_REAP_SECS.to_be_bytes().to_vec(),
+        ),
+        (
+            cap::TLV_CLIENT_VERSION,
+            env!("CARGO_PKG_VERSION").as_bytes().to_vec(),
+        ),
+    ];
+    // 随机填充 TLV (0x00, 预算允许时追加): 散布 CAP_REQ 密文长度, 消灭定长指纹;
+    // 服务端按未知 TLV type 静默忽略 (仍校验边界)。
+    if let Some(pad) =
+        cap::make_padding_tlv(cap::MAX_CAP_TLV_LEN.saturating_sub(cap::encoded_tlvs_len(&tlvs)))
+    {
+        tlvs.push(pad);
+    }
+    let req = cap::encode_cap_req(client_caps, &tlvs)
+        .map_err(|e| anyhow::anyhow!("cap negotiation: 构造 CAP_REQ 失败: {e}"))?;
+    writer
+        .send_data(&req)
+        .await
+        .map_err(|e| anyhow::anyhow!("cap negotiation: 发送 CAP_REQ 失败: {e}"))?;
+
+    // 3. 流式读 CAP_ACK (记录边界无关: 无论单记录、多记录还是 1B padding 碎片均兼容):
+    //    先累积至 >= 8B 解析头 (校验哨兵/ver/tlv_len ≤ 512), 再累积至精确 8 + tlv_len;
+    //    与 TIME_SYNC / CIPHER_ACK 共用同一份 `control_frame_timeout()` 8–12s 抖动预算。
+    let ctl_deadline = Instant::now() + control_frame_timeout();
+    let (agreed_caps, ack_tlvs) = recv_cap_ack_frame(reader, ctl_deadline)
+        .await
+        .map_err(|e| cap_control_err("CAP_ACK", e))?;
+
+    // 4. fail-closed: agreed_caps 必须是 client_caps 的子集。
+    cap::validate_agreed_caps(client_caps, agreed_caps)
+        .map_err(|e| anyhow::anyhow!("cap negotiation: {e}"))?;
+
+    // 5. 确定性状态切换 (与服务端同序): rekey → padding → max_age。
+    if agreed_caps & cap::CAP_AES256GCM != 0 {
+        writer.rekey(crate::crypto::cipher::Cipher::Aes256Gcm);
+        reader.rekey(crate::crypto::cipher::Cipher::Aes256Gcm);
+    }
+    if agreed_caps & cap::CAP_TLS_PADDING != 0 {
+        // set_padding(true) 内部重置 records_sent (off → on): 后续业务帧完整享受
+        // scheme 整形槽位; 收端恒剥零无需开关 (CryptoReader 无条件剥尾零)。
+        writer.set_padding(true);
+        debug!("cap negotiation: tls_padding enabled for subsequent data frames");
+    }
+    let max_age = if agreed_caps & cap::CAP_IDLE_HINT != 0 {
+        ack_tlvs.idle_reap_secs.map(cap::client_max_age_from_reap)
+    } else {
+        None
+    };
+    debug!(
+        "cap negotiation: agreed_caps={agreed_caps:#x} reap={:?} max_age={max_age:?}",
+        ack_tlvs.idle_reap_secs
+    );
+    Ok(max_age)
+}
+
+/// 跨记录流式接收 `CAP_ACK` (记录边界无关):
+/// - 支持服务端单次 `send_data(&ack)` 发整帧, 也支持 `tls_padding` 拆成任意 1B 碎片 + 空记录;
+/// - 连续空记录上限 16 条, 帧总长硬封顶 `8 + MAX_CAP_TLV_LEN`, 多余尾字节 fail-closed。
+async fn recv_cap_ack_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut CryptoReader<R>,
+    deadline: Instant,
+) -> std::result::Result<(u32, crate::crypto::cap::ParsedTlvs), RecvControlError> {
+    use crate::crypto::cap;
+
+    const MAX_CONSECUTIVE_EMPTY: usize = 16;
+    let max_frame_len = cap::CAP_HEADER_LEN + cap::MAX_CAP_TLV_LEN;
+    let mut buf = Vec::with_capacity(cap::CAP_HEADER_LEN + 16);
+    let mut consecutive_empty = 0usize;
+    let mut parsed_header: Option<(u32, usize)> = None;
+
+    loop {
+        if parsed_header.is_none() && buf.len() >= cap::CAP_HEADER_LEN {
+            let hdr8: [u8; cap::CAP_HEADER_LEN] = buf[..cap::CAP_HEADER_LEN].try_into().unwrap();
+            let (caps, tlv_len) = cap::parse_cap_header(&hdr8, cap::CAP_ACK_SENTINEL)
+                .map_err(|e| RecvControlError::Format(e.to_string()))?;
+            let expected_len = cap::CAP_HEADER_LEN + tlv_len;
+            if buf.len() > expected_len {
+                return Err(RecvControlError::Format(format!(
+                    "CAP_ACK trailing bytes: got {}, expected {expected_len}",
+                    buf.len()
+                )));
+            }
+            parsed_header = Some((caps, expected_len));
+        }
+
+        if let Some((caps, expected_len)) = parsed_header {
+            if buf.len() == expected_len {
+                let tlvs = cap::parse_cap_tlvs(&buf[cap::CAP_HEADER_LEN..expected_len])
+                    .map_err(|e| RecvControlError::Format(e.to_string()))?;
+                return Ok((caps, tlvs));
+            }
+        }
+
+        let target_limit = parsed_header.map_or(max_frame_len, |(_, exp)| exp);
+        match tokio::time::timeout_at(deadline, reader.recv_data()).await {
+            Ok(Ok(v)) if v.is_empty() => {
+                consecutive_empty += 1;
+                if consecutive_empty > MAX_CONSECUTIVE_EMPTY {
+                    return Err(RecvControlError::Format(format!(
+                        "too many consecutive empty padding records (>{MAX_CONSECUTIVE_EMPTY})"
+                    )));
+                }
+            }
+            Ok(Ok(v)) => {
+                consecutive_empty = 0;
+                if buf.len() + v.len() > target_limit {
+                    return Err(RecvControlError::Format(format!(
+                        "CAP_ACK oversized: got {} bytes, limit {target_limit}",
+                        buf.len() + v.len()
+                    )));
+                }
+                buf.extend_from_slice(&v);
+            }
+            Ok(Err(e)) => return Err(RecvControlError::Reader(e)),
+            Err(_) => return Err(RecvControlError::Timeout),
+        }
+    }
+}
+
+/// 控制帧接收错误 → anyhow (保留超时/reader/格式各自的语义文案)。
+fn cap_control_err(stage: &str, e: RecvControlError) -> anyhow::Error {
+    match e {
+        RecvControlError::Timeout => anyhow::anyhow!("cap negotiation: 等待 {stage} 超时"),
+        RecvControlError::Reader(err) => {
+            anyhow::anyhow!("cap negotiation: 接收 {stage} 失败: {err}")
+        }
+        RecvControlError::Format(m) => anyhow::anyhow!("cap negotiation: {stage} 格式异常: {m}"),
     }
 }
 
@@ -943,8 +1306,11 @@ pub struct WarmPool {
     /// 池创建时间基准 (用于 on-demand 认证失败突发去抖)。
     created_at: Instant,
     /// 上一次由 on-demand 计入 `auth_tracker` 的相对毫秒数 (+1 偏移, 0 表示从未计入):
-    /// 2s 窗口内最多计 1 次, 避免冷池突发并行拨号在单次 5G 瞬态丢包中瞬间凑满 5/5 触发 5 分钟熔断。
+    /// 2s 窗口内最多计 1 次, 避免冷池突发并行拨号在单次 5G 瞬态丢包中瞬间凑满 5/5 触发熔断。
     on_demand_last_auth_fail_ms: Arc<AtomicU64>,
+    /// [C1] 最近一次 `get()` 活跃时刻 (相对 `created_at` 的毫秒数, 初始化为创建时刻):
+    /// Arc 共享给 builder 协程做空闲停建闸口判定, 见 [`POOL_IDLE_PAUSE_SECS`]。
+    last_active_ms: Arc<AtomicU64>,
 }
 
 /// 隧道 socket 重传硬上限 (毫秒): 发送队列非空时 Linux 内核会停止发送 Keepalive 探测,
@@ -1018,6 +1384,8 @@ impl WarmPool {
         let is_probe = Arc::new(AtomicBool::new(false));
         let created_at = Instant::now();
         let on_demand_last_auth_fail_ms = Arc::new(AtomicU64::new(0));
+        // [C1] 活跃时刻初始化为创建时刻 (0 = created_at), builder 停建闸口共用。
+        let last_active_ms = Arc::new(AtomicU64::new(0));
 
         // 并发拨号上限: 至少 16 (图片秒开), 至多 32 (防 thundering herd)。
         // 平滑靠回流 + notify (见 refill_or_take), 而非压低并发 —— 太低的并发
@@ -1041,6 +1409,7 @@ impl WarmPool {
             is_probe: is_probe.clone(),
             created_at,
             on_demand_last_auth_fail_ms,
+            last_active_ms: last_active_ms.clone(),
         };
 
         let in_flight = Arc::new(AtomicUsize::new(0));
@@ -1152,6 +1521,9 @@ impl WarmPool {
         let task_done_builder = task_done_notify.clone();
         let purge_gen_builder = Arc::clone(&purge_gen);
         let is_probe_builder = Arc::clone(&is_probe);
+        // [C1] 空闲停建闸口共享状态: 活跃时间戳 + 池创建时刻基准。
+        let last_active_builder = Arc::clone(&last_active_ms);
+        let created_at_builder = created_at;
 
         tokio::spawn(async move {
             info!("WarmPool (Elastic) initialized. Capacity: {}", initial_size);
@@ -1162,13 +1534,34 @@ impl WarmPool {
                     break;
                 }
 
+                // [C1] 空闲停建闸口: 池内连续 POOL_IDLE_PAUSE_SECS 无 get() 流量
+                // (息屏/夜间) 时暂停后台预热, 只监听 shutdown/demand 唤醒或 5s 低频复查,
+                // 不发起新握手; get() 到达即 refresh_last_active + demand_notify 恢复补货。
+                if is_pool_idle_paused(
+                    last_active_builder.load(Ordering::Relaxed),
+                    created_at_builder.elapsed().as_millis() as u64,
+                ) {
+                    if shutdown_builder.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = builder_shutdown_builder.notified() => break,
+                        _ = demand_builder.notified() => {},
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                    continue;
+                }
+
                 // 认证失败频控暂停: 连续认证失败 >= 5 次时暂停后台补池,
-                // 直到 purge_idle 触发自愈或满 5 分钟超时恢复
+                // 直到 purge_idle 触发自愈或满 90s 超时恢复 ([A4])
                 let is_paused = {
                     let mut stats = stats_builder.write().unwrap_or_else(|e| e.into_inner());
                     let (paused, expired) = stats.check_auth_pause(Instant::now());
                     if expired {
-                        tracing::info!("WarmPool: 连续认证失败暂停已满 5 分钟, 自动恢复后台预热");
+                        tracing::info!(
+                            "WarmPool: 连续认证失败暂停已满 {}s, 自动恢复后台预热",
+                            AUTH_PAUSE_DURATION.as_secs()
+                        );
                     }
                     paused
                 };
@@ -1194,14 +1587,16 @@ impl WarmPool {
                     || current_idle + current_in_flight >= current_max
                 {
                     // 等待消费者拿走连接，或者Manager提升目标值；
-                    // 需求唤醒: get()/purge_idle() 池空时可立即唤醒补货
+                    // 需求唤醒: get()/purge_idle() 池空时可立即唤醒补货。
+                    // [C1] 池满等待周期 50ms → 200ms: 已带 demand/shutdown 事件唤醒,
+                    // 不影响突发响应速度, 只降低空闲期无谓轮询唤醒。
                     if shutdown_builder.load(Ordering::Relaxed) {
                         break;
                     }
                     tokio::select! {
                         _ = builder_shutdown_builder.notified() => break,
                         _ = demand_builder.notified() => {},
-                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                     }
                     continue;
                 }
@@ -1362,7 +1757,9 @@ impl WarmPool {
                                 };
                                 if just_paused {
                                     tracing::warn!(
-                                        "WarmPool: 连续认证失败达到 5 次, 暂停后台预热 5 分钟 (等待 purge_idle 或超时恢复)"
+                                        "WarmPool: 连续认证失败达到 {} 次, 暂停后台预热 {}s (等待 purge_idle 或超时恢复)",
+                                        AUTH_FAILURES_THRESHOLD,
+                                        AUTH_PAUSE_DURATION.as_secs()
                                     );
                                 }
                                 in_flight_task.fetch_sub(1, Ordering::SeqCst);
@@ -1449,9 +1846,21 @@ impl WarmPool {
         let mut stats = self.stats.write().unwrap_or_else(|e| e.into_inner());
         let (paused, expired) = stats.check_auth_pause(Instant::now());
         if expired {
-            tracing::info!("WarmPool: 连续认证失败暂停已满 5 分钟, 自动恢复后台预热");
+            tracing::info!(
+                "WarmPool: 连续认证失败暂停已满 {}s, 自动恢复后台预热",
+                AUTH_PAUSE_DURATION.as_secs()
+            );
         }
         paused
+    }
+
+    /// [C1] 刷新活跃时间戳: `get()` 入口调用,
+    /// 使停建闸口 ([`POOL_IDLE_PAUSE_SECS`]) 感知到流量恢复。
+    pub(crate) fn refresh_last_active(&self) {
+        self.last_active_ms.store(
+            self.created_at.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
     }
 
     /// 核心握手逻辑：建立 TCP 并包装 AEAD Crypto 层
@@ -1467,96 +1876,113 @@ impl WarmPool {
         };
 
         // 5. v0.4+ 协议: 收 server 主动下发的 TIME_SYNC 帧, 写入对应节点的每服务器 TIME_OFFSET.
-        //    帧格式: [0x01 type][0x01/0x02 ver][8B u64 BE server unix sec] = 10 字节
+        //    帧格式: [0x01 type][proto_ver][8B u64 BE server unix sec] = 10 字节
         //    v0.15 改为 fail-closed: v0.15 服务端恒发 TIME_SYNC, 超时 / 解密失败 / 非预期帧
         //    均直接返回错误放弃该连接。v0.17.13 起按流累积收满 10 字节 (兼容 tls_padding 拆包与前导空记录)。
-        // proto_ver 0x02 = 服务端开了 cipher agility, 需在下方协商。
+        // proto_ver 0x02 = 服务端开了 cipher agility; >= 0x03 = 服务端开了 Class 1 统一能力协商。
         let server_key = cfg_server_key(cfg);
-        let server_agility = match recv_exact_control_frame(
-            &mut crypto_reader,
-            10,
-            std::time::Duration::from_secs(3),
-        )
-        .await
-        {
-            Ok(data) => {
-                process_time_sync_frame_opt_for(&data, update_time_offset, Some(&server_key))?
-            }
-            Err(RecvControlError::Reader(e)) => {
-                // 解密失败 = 服务端很可能拒了本次认证、把连接转发到了伪装站, 我们却在用
-                // 密码派生的会话密钥去解伪装站的 TLS 流量 → 解不开。这是"认证没过"的信号。
-                // 池子每次补货都会撞到, 故只详细提示一次 (避免刷屏)。
-                static HINTED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !HINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    // 统一诊断文案 (与服务端 control.rs 共用, 见 hello_auth::session_decrypt_failure_hint)。
-                    tracing::warn!(
-                        "隧道认证疑似失败 (TIME_SYNC 解密失败: {:?})。{}",
-                        e,
-                        crate::crypto::hello_auth::session_decrypt_failure_hint()
-                    );
-                } else {
-                    tracing::debug!("TIME_SYNC: recv failed: {:?}", e);
+        // [A3] 控制帧超时对齐上游 v0.18.0: 基准 10s ± 2s 抖动 (8–12s), 不再硬编码 3s。
+        let time_sync_timeout = control_frame_timeout();
+        let time_sync_mode =
+            match recv_exact_control_frame(&mut crypto_reader, 10, time_sync_timeout).await {
+                Ok(data) => {
+                    process_time_sync_frame_opt_for(&data, update_time_offset, Some(&server_key))?
                 }
-                return Err(AuthFailure(format!("TIME_SYNC 接收/解密失败: {:?}", e)).into());
-            }
-            Err(RecvControlError::Format(msg)) => {
-                tracing::warn!("TIME_SYNC: unexpected frame ({msg})");
-                return Err(AuthFailure(format!("TIME_SYNC 非预期帧 ({msg})")).into());
-            }
-            Err(RecvControlError::Timeout) => {
-                tracing::warn!("TIME_SYNC: 等待服务端时间帧超时 (3s), 放弃建连 (fail-closed)");
-                // 网络超时不是认证失败, 不得计入 auth_tracker 的认证失败计数
-                anyhow::bail!("TIME_SYNC 等待超时 (3s)");
-            }
-        };
-
-        // 6. cipher agility 协商 (仅服务端广播 0x02 时): 发 CIPHER_NEGO(本机AES), 读 CIPHER_ACK,
-        //    两端 rekey 到协商 cipher。协商在加密 ChaCha20 信道内完成, ClientHello 未动 (指纹不变)。
-        //    v0.15 fail-closed: 已发送 CIPHER_NEGO 后, CIPHER_ACK 超时 / 格式异常 / recv 错误
-        //    均直接报错断开, 避免两端密钥或密码套件状态不同步导致死隧道入池。
-        if server_agility {
-            let nego = crate::crypto::cipher::build_cipher_nego(
-                crate::crypto::cipher::local_supports_aes(),
-            );
-            crypto_writer
-                .send_data(&nego)
-                .await
-                .map_err(|e| anyhow::anyhow!("cipher agility: 发送 CIPHER_NEGO 失败: {e}"))?;
-            let ack = match recv_exact_control_frame(
-                &mut crypto_reader,
-                2,
-                std::time::Duration::from_secs(3),
-            )
-            .await
-            {
-                Ok(ack) => ack,
                 Err(RecvControlError::Reader(e)) => {
-                    tracing::warn!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
-                    anyhow::bail!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
+                    // 解密失败 = 服务端很可能拒了本次认证、把连接转发到了伪装站, 我们却在用
+                    // 密码派生的会话密钥去解伪装站的 TLS 流量 → 解不开。这是"认证没过"的信号。
+                    // 池子每次补货都会撞到, 故只详细提示一次 (避免刷屏)。
+                    static HINTED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !HINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        // 统一诊断文案 (与服务端 control.rs 共用, 见 hello_auth::session_decrypt_failure_hint)。
+                        tracing::warn!(
+                            "隧道认证疑似失败 (TIME_SYNC 解密失败: {:?})。{}",
+                            e,
+                            crate::crypto::hello_auth::session_decrypt_failure_hint()
+                        );
+                    } else {
+                        tracing::debug!("TIME_SYNC: recv failed: {:?}", e);
+                    }
+                    return Err(AuthFailure(format!("TIME_SYNC 接收/解密失败: {:?}", e)).into());
                 }
                 Err(RecvControlError::Format(msg)) => {
-                    tracing::warn!("cipher agility: CIPHER_ACK 格式异常 ({msg})");
-                    anyhow::bail!("cipher agility: CIPHER_ACK 格式异常 ({msg})");
+                    tracing::warn!("TIME_SYNC: unexpected frame ({msg})");
+                    return Err(AuthFailure(format!("TIME_SYNC 非预期帧 ({msg})")).into());
                 }
                 Err(RecvControlError::Timeout) => {
-                    tracing::warn!("cipher agility: 等待 CIPHER_ACK 超时 (3s)");
-                    anyhow::bail!("cipher agility: 等待 CIPHER_ACK 超时 (3s)");
+                    tracing::warn!(
+                        "TIME_SYNC: 等待服务端时间帧超时 ({}ms), 放弃建连 (fail-closed)",
+                        time_sync_timeout.as_millis()
+                    );
+                    // 网络超时不是认证失败, 不得计入 auth_tracker 的认证失败计数
+                    anyhow::bail!("TIME_SYNC 等待超时 ({}ms)", time_sync_timeout.as_millis());
                 }
             };
-            if let Some(final_cipher) = crate::crypto::cipher::parse_cipher_ack(&ack) {
-                if final_cipher != crypto_writer.cipher() {
-                    crypto_writer.rekey(final_cipher);
-                    crypto_reader.rekey(final_cipher);
+
+        // 6. 控制阶段按 proto_ver 分派: Legacy 无协商; CipherAgility 走旧 CIPHER_NEGO/CIPHER_ACK;
+        //    Cap (>= 0x03) 走单轮 CAP_REQ/CAP_ACK 统一协商 (客户端无条件支持, 无需开关)。
+        //    协商均在加密 ChaCha20 信道内完成, ClientHello 未动 (指纹不变)。
+        //    v0.15 fail-closed: 已发协商帧后, ACK 超时 / 格式异常 / recv 错误 / agreed 非子集
+        //    均直接报错断开, 避免两端密钥或密码套件状态不同步导致死隧道入池。
+        let mut negotiated_max_age: Option<u64> = None;
+        match time_sync_mode {
+            TimeSyncMode::Legacy => {}
+            TimeSyncMode::CipherAgility => {
+                // 仅服务端广播 0x02 时: 发 CIPHER_NEGO(本机AES), 读 CIPHER_ACK, 两端 rekey。
+                let nego = crate::crypto::cipher::build_cipher_nego(
+                    crate::crypto::cipher::local_supports_aes(),
+                );
+                crypto_writer
+                    .send_data(&nego)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("cipher agility: 发送 CIPHER_NEGO 失败: {e}"))?;
+                let cipher_ack_timeout = control_frame_timeout();
+                let ack = match recv_exact_control_frame(&mut crypto_reader, 2, cipher_ack_timeout)
+                    .await
+                {
+                    Ok(ack) => ack,
+                    Err(RecvControlError::Reader(e)) => {
+                        tracing::warn!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
+                        anyhow::bail!("cipher agility: 接收 CIPHER_ACK 失败: {e}");
+                    }
+                    Err(RecvControlError::Format(msg)) => {
+                        tracing::warn!("cipher agility: CIPHER_ACK 格式异常 ({msg})");
+                        anyhow::bail!("cipher agility: CIPHER_ACK 格式异常 ({msg})");
+                    }
+                    Err(RecvControlError::Timeout) => {
+                        tracing::warn!(
+                            "cipher agility: 等待 CIPHER_ACK 超时 ({}ms)",
+                            cipher_ack_timeout.as_millis()
+                        );
+                        anyhow::bail!(
+                            "cipher agility: 等待 CIPHER_ACK 超时 ({}ms)",
+                            cipher_ack_timeout.as_millis()
+                        );
+                    }
+                };
+                if let Some(final_cipher) = crate::crypto::cipher::parse_cipher_ack(&ack) {
+                    if final_cipher != crypto_writer.cipher() {
+                        crypto_writer.rekey(final_cipher);
+                        crypto_reader.rekey(final_cipher);
+                    }
+                    tracing::debug!("cipher agility 协商为 {:?}", final_cipher);
+                } else {
+                    tracing::warn!("cipher agility: CIPHER_ACK 格式异常");
+                    anyhow::bail!("cipher agility: CIPHER_ACK 格式异常");
                 }
-                tracing::debug!("cipher agility 协商为 {:?}", final_cipher);
-            } else {
-                tracing::warn!("cipher agility: CIPHER_ACK 格式异常");
-                anyhow::bail!("cipher agility: CIPHER_ACK 格式异常");
+            }
+            TimeSyncMode::Cap => {
+                negotiated_max_age = negotiate_cap(&mut crypto_reader, &mut crypto_writer).await?;
             }
         }
 
-        Ok(Tunnel::new(crypto_reader, crypto_writer))
+        let mut tunnel = Tunnel::new(crypto_reader, crypto_writer);
+        if let Some(age) = negotiated_max_age {
+            // CAP_IDLE_HINT 命中: 按服务端生效 reap 覆盖空闲回收寿命 (严格小于 reap)。
+            tunnel.set_max_age_sec(age);
+        }
+        Ok(tunnel)
     }
 
     /// 物理 TCP 建连 + 伪装握手 + 派生密钥 (默认路径; 带 brutal/nodelay/裸 fd 快路径, Tcp 变体)。
@@ -1634,6 +2060,11 @@ impl WarmPool {
             last_err.unwrap_or_else(|| anyhow::anyhow!("connect to {addr} failed"))
         })?;
         stream.set_nodelay(true)?; // 关 Nagle, 降首包延迟
+                                   // [B3] 对齐上游 v0.18.0: 限制内核未发送队列 16KB, 防发送缓冲膨胀恶化弱网交互延迟 (best-effort)。
+        crate::net_util::set_tcp_notsent_lowat(
+            stream.as_raw_fd(),
+            crate::net_util::TUNNEL_TCP_NOTSENT_LOWAT,
+        );
 
         let (mut read_half, mut write_half) = stream.into_split();
         let hs = Self::do_fake_tls(&mut read_half, &mut write_half, cfg).await?;
@@ -1850,6 +2281,11 @@ impl WarmPool {
         if self.is_shutdown() {
             return Err(anyhow::anyhow!("pool is shutdown"));
         }
+        // [C1] get() 入口立即刷新活跃时间戳并唤醒 builder:
+        // 空闲停建闸口暂停预热后, 首波请求即刻恢复补货;
+        // 下方 on-demand 即时拨号继续以 0 阻塞承接首波请求。
+        self.refresh_last_active();
+        self.demand_notify.notify_one();
         self.metrics.total_gets.fetch_add(1, Ordering::Relaxed);
         let wait_start = Instant::now();
 
@@ -1861,9 +2297,24 @@ impl WarmPool {
         self.demand_notify.notify_one();
 
         // [POOL-02] 冷池认证失败熔断: auth_pause 生效期间不得绕过熔断发起 on-demand
-        // 并行重拨 (否则错误凭据被并行拨号高频捶打, 熔断形同虚设), 直接返回错误。
+        // 并行重拨 (否则错误凭据被并行拨号高频捶打, 熔断形同虚设)。
+        // [A4] 但为避免熔断把冷池锁死成 90s 死区, 每 30s 放行 1 次低频自愈探测
+        // (单并发: 门控先消费再放行); 探测成功经 record_latency → record_success
+        // 立即解除熔断, 失败则刷新 last_probe_at 继续熔断。
+        let mut recovery_probe = false;
         if self.is_auth_paused() {
-            return Err(anyhow::anyhow!("pool is auth paused"));
+            let allow_probe = {
+                let mut stats = self.stats.write().unwrap_or_else(|e| e.into_inner());
+                stats.auth_tracker.should_allow_probe(Instant::now())
+            };
+            if !allow_probe {
+                return Err(anyhow::anyhow!("pool is auth paused"));
+            }
+            recovery_probe = true;
+            tracing::info!(
+                "WarmPool: 认证熔断期内放行 1 次低频自愈探测 ({}s 限频, 单并发)",
+                AUTH_PAUSE_PROBE_INTERVAL.as_secs()
+            );
         }
 
         // 路径 2: 预热池耗尽 → 即时并行拨号 (信号量限流) + 与后台补货竞争
@@ -1912,7 +2363,7 @@ impl WarmPool {
                     Err(e) => {
                         // [POOL-02] on-demand 重拨失败同样计入失败/认证熔断统计,
                         // 与 builder 同口径 (AuthFailure downcast); 但对认证失败做 2s 突发去抖,
-                        // 防止冷池并发 16 条拨号在单次瞬态丢包中瞬间凑满 5/5 触发 5 分钟熔断。
+                        // 防止冷池并发 16 条拨号在单次瞬态丢包中瞬间凑满 5/5 触发熔断。
                         let is_auth = e.downcast_ref::<AuthFailure>().is_some();
                         let should_record = if is_auth {
                             const AUTH_FAIL_DEBOUNCE_MS: u64 = 2_000;
@@ -1947,6 +2398,11 @@ impl WarmPool {
                                     "WarmPool: on-demand 重拨连续认证失败达阈值, 进入熔断暂停"
                                 );
                             }
+                        }
+                        if recovery_probe {
+                            // [A4] 自愈探测失败: 刷新探测时刻, 下次探测再等满 30s (限频防抖)。
+                            let mut stats = stats.write().unwrap_or_else(|e| e.into_inner());
+                            stats.auth_tracker.record_probe_failure(Instant::now());
                         }
                     }
                 }
@@ -2388,10 +2844,12 @@ mod warm_pool_dispatch_tests {
 
     /// 回归 [POOL-02]: 冷池触发 auth_pause 后, get() 的 on-demand 路径必须立即
     /// 返回 Err —— 不得绕过熔断并行重拨 (否则错误凭据被高频捶打且熔断失效)。
+    /// [A4] 30s 自愈探测门控存在: 本测试预消费探针名额, 聚焦验证「无探针名额时
+    /// get() 立即返回 Err」; 探针门控自身的放行/防抖由 `test_auth_pause_probe_gate` 覆盖。
     #[tokio::test]
     async fn get_returns_err_immediately_when_auth_paused() {
         let pool = test_pool();
-        // 模拟冷池连续 5 次认证失败 (has_ever_succeeded=false) → 触发 5 分钟熔断暂停。
+        // 模拟冷池连续 5 次认证失败 (has_ever_succeeded=false) → 触发 90s 熔断暂停。
         {
             let mut stats = pool.stats.write().unwrap_or_else(|e| e.into_inner());
             for _ in 0..5 {
@@ -2399,6 +2857,11 @@ mod warm_pool_dispatch_tests {
             }
         }
         assert!(pool.is_auth_paused(), "前置条件: 池应处于认证熔断暂停");
+        // 预消费 30s 低频自愈探测名额 → 后续 get() 必须立即返回 Err。
+        {
+            let mut stats = pool.stats.write().unwrap_or_else(|e| e.into_inner());
+            stats.auth_tracker.record_probe_failure(Instant::now());
+        }
 
         let start = Instant::now();
         let res = tokio::time::timeout(Duration::from_secs(3), pool.get()).await;
@@ -2418,6 +2881,42 @@ mod warm_pool_dispatch_tests {
         pool.shutdown();
     }
 
+    /// [C1] WarmPool 集成: get() 入口必须刷新活跃时间戳 (停建闸口靠它感知
+    /// 流量恢复、builder 被 demand_notify 唤醒后据此恢复补货)。
+    /// 用认证熔断 + 预消费探针名额保证 get() 快速返回 Err (避免 on-demand
+    /// 失败后回落 wait_for_queue 苦等 10s), 只验证入口刷新副作用。
+    #[tokio::test]
+    async fn get_refreshes_activity_timestamp() {
+        let pool = test_pool();
+        // 前置: 冷池连续 5 次认证失败 → 熔断暂停; 预消费 30s 自愈探针名额。
+        {
+            let mut stats = pool.stats.write().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..5 {
+                stats.record_failure_typed(true);
+            }
+            stats.auth_tracker.record_probe_failure(Instant::now());
+        }
+        // 保证 created_at.elapsed() > 0, 以便观察刷新 (新池初始 last_active=0)。
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let before = pool.last_active_ms.load(Ordering::Relaxed);
+        assert_eq!(before, 0, "新池活跃时刻初始应为 0 (创建时刻)");
+
+        // get() 入口 (在熔断返回之前) 必须刷新 last_active_ms 到当前时刻。
+        let res = tokio::time::timeout(Duration::from_secs(3), pool.get()).await;
+        match res {
+            Ok(Err(_)) => {}
+            Ok(Ok(_)) => panic!("熔断暂停期间不得派发隧道"),
+            Err(_) => panic!("熔断暂停期间的 get() 应立即返回 Err, 不得苦等后台补货"),
+        }
+        let after = pool.last_active_ms.load(Ordering::Relaxed);
+        let now_ms = pool.created_at.elapsed().as_millis() as u64;
+        assert!(
+            after > before && after <= now_ms,
+            "get() 入口应已把活跃时刻刷新到当前: before={before} after={after} now={now_ms}"
+        );
+        pool.shutdown();
+    }
+
     /// 探针模式 TIME_SYNC 隔离: `update_time_offset = false` 时正常解析 cipher agility
     /// 标志, 但不得覆写全局 `TIME_OFFSET` (防止节点测速干扰活跃主连接的时钟偏移)。
     #[test]
@@ -2432,8 +2931,12 @@ mod warm_pool_dispatch_tests {
         frame[0] = 0x01;
         frame[1] = crate::crypto::cipher::PROTO_VER_AGILITY;
         frame[2..10].copy_from_slice(&drifted_server_time.to_be_bytes());
-        let agility = process_time_sync_frame_opt(&frame, false).expect("探针帧解析应成功");
-        assert!(agility, "PROTO_VER_AGILITY 应返回 true");
+        let mode = process_time_sync_frame_opt(&frame, false).expect("探针帧解析应成功");
+        assert_eq!(
+            mode,
+            TimeSyncMode::CipherAgility,
+            "PROTO_VER_AGILITY 应分派 CipherAgility"
+        );
         let delta =
             (crate::time_sync::now_sec() as i64 - crate::time_sync::local_now_sec() as i64).abs();
         assert!(
@@ -2558,5 +3061,187 @@ mod control_frame_tests {
             matches!(err, RecvControlError::Timeout),
             "必须报 Timeout 错误, 实际: {err:?}"
         );
+    }
+
+    /// [B1] TIME_SYNC proto_ver 分派: 0x01/0x02/0x03/0x04/0xFF 无条件接受 (零断代兼容),
+    /// 0x00 与非法帧 fail-closed。
+    #[test]
+    fn time_sync_proto_ver_dispatch_and_fail_closed() {
+        let _g = crate::time_sync::tests::TEST_LOCK.lock().unwrap();
+        let _restore = crate::time_sync::tests::OffsetGuard;
+        crate::time_sync::tests::reset_offset();
+
+        let now = crate::time_sync::local_now_sec();
+        let make_frame = |ver: u8, ts: u64| -> [u8; 10] {
+            let mut f = [0u8; 10];
+            f[0] = 0x01;
+            f[1] = ver;
+            f[2..10].copy_from_slice(&ts.to_be_bytes());
+            f
+        };
+
+        // update_time_offset = false: 不写全局 TIME_OFFSET (无副作用)。
+        let res = process_time_sync_frame_opt(
+            &make_frame(crate::crypto::cipher::PROTO_VER_LEGACY, now + 10),
+            false,
+        )
+        .expect("解析应成功");
+        assert_eq!(res, TimeSyncMode::Legacy, "Legacy proto_ver 0x01");
+        let res = process_time_sync_frame_opt(
+            &make_frame(crate::crypto::cipher::PROTO_VER_AGILITY, now + 20),
+            false,
+        )
+        .expect("解析应成功");
+        assert_eq!(
+            res,
+            TimeSyncMode::CipherAgility,
+            "CipherAgility proto_ver 0x02"
+        );
+        // Cap (0x03) 及未来版本 (0x04+): 新客户端无条件支持。
+        for ver in [crate::crypto::cap::PROTO_VER_CAP, 0x04, 0xFF] {
+            let res = process_time_sync_frame_opt(&make_frame(ver, now + 30), false);
+            assert!(res.is_ok(), "proto_ver {ver:#04x} 必须被接受");
+            assert_eq!(
+                res.unwrap(),
+                TimeSyncMode::Cap,
+                "proto_ver >= 0x03 必须分派 Cap"
+            );
+        }
+
+        // fail-closed: 非法 proto_ver 0x00 / 长度异常 / 帧类型异常。
+        let mut bad_ver = [0x01u8; 10];
+        bad_ver[1] = 0x00;
+        assert!(
+            process_time_sync_frame_opt(&bad_ver, false).is_err(),
+            "proto_ver 0x00 必须 fail-closed"
+        );
+        assert!(process_time_sync_frame_opt(&[0x01, 0x01], false).is_err());
+        assert!(process_time_sync_frame_opt(&[0x01; 11], false).is_err());
+        let mut bad_type = [0x01u8; 10];
+        bad_type[0] = 0x02;
+        assert!(process_time_sync_frame_opt(&bad_type, false).is_err());
+    }
+
+    /// 模拟服务端: 流式读完客户端 CAP_REQ (记录边界无关), 返回 TLV 区。
+    async fn drain_cap_req<R: AsyncReadExt + Unpin>(reader: &mut CryptoReader<R>) -> Vec<u8> {
+        use crate::crypto::cap;
+        let mut buf = Vec::new();
+        let tlv_len = loop {
+            if buf.len() >= cap::CAP_HEADER_LEN {
+                let hdr8: [u8; cap::CAP_HEADER_LEN] =
+                    buf[..cap::CAP_HEADER_LEN].try_into().unwrap();
+                let (_, tl) =
+                    cap::parse_cap_header(&hdr8, cap::CAP_REQ_SENTINEL).expect("CAP_REQ 头应合法");
+                break tl;
+            }
+            let v = reader.recv_data().await.unwrap();
+            if !v.is_empty() {
+                buf.extend_from_slice(&v);
+            }
+        };
+        while buf.len() < cap::CAP_HEADER_LEN + tlv_len {
+            let v = reader.recv_data().await.unwrap();
+            if !v.is_empty() {
+                buf.extend_from_slice(&v);
+            }
+        }
+        buf[cap::CAP_HEADER_LEN..].to_vec()
+    }
+
+    /// [B1] CAP_ACK 跨记录拆包重组: 服务端 send_data 发整帧, 被 tls_padding 方案切成
+    /// 前导空记录 + 多条小记录; recv_cap_ack_frame 必须记录边界无关地重组并正确解析。
+    #[tokio::test]
+    async fn cap_ack_split_across_records_reassembles() {
+        use crate::crypto::cap;
+        let master = [34u8; 32];
+        let (a, b) = duplex(64 * 1024);
+        // 方案: 首条空记录 + 多条 4B 内容记录, 把 ACK 切成碎片。
+        let mut writer = padded_writer(a, &master, vec![(1, 1), (5, 5), (5, 5), (5, 5), (5, 5)]);
+        let mut reader = CryptoReader::new(b, &master, false);
+
+        let tlvs = vec![
+            (cap::TLV_IDLE_REAP_SECS, 120u16.to_be_bytes().to_vec()),
+            (cap::TLV_CLIENT_VERSION, b"test-client".to_vec()),
+        ];
+        let agreed = cap::CAP_TLS_PADDING | cap::CAP_IDLE_HINT;
+        let ack = cap::encode_cap_ack(agreed, &tlvs).unwrap();
+        writer.send_data(&ack).await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (caps, parsed) = recv_cap_ack_frame(&mut reader, deadline)
+            .await
+            .expect("CAP_ACK 重组应成功");
+        assert_eq!(caps, agreed);
+        assert_eq!(parsed.idle_reap_secs, Some(120));
+        assert_eq!(parsed.client_version.as_deref(), Some("test-client"));
+    }
+
+    /// [B1] negotiate_cap fail-closed: 服务端强塞客户端未请求的能力 bit
+    /// (agreed ⊄ client_caps) 必须报错中止建连。
+    #[tokio::test]
+    async fn cap_negotiation_rejects_non_subset_ack() {
+        use crate::crypto::cap;
+        let master = [35u8; 32];
+        // 双向 duplex: client_tx → server_rx (CAP_REQ), server_tx → client_rx (CAP_ACK)。
+        // 方向密钥: 客户端 writer(init=true)="c2s" ↔ 服务端 reader(init=false);
+        //           服务端 writer(init=false)="s2c" ↔ 客户端 reader(init=true)。
+        let (client_tx, server_rx) = duplex(64 * 1024);
+        let (server_tx, client_rx) = duplex(64 * 1024);
+        let mut writer = CryptoWriter::new(client_tx, &master, true);
+        let mut reader = CryptoReader::new(client_rx, &master, true);
+
+        let server = tokio::spawn(async move {
+            let mut s_reader = CryptoReader::new(server_rx, &master, false);
+            let mut s_writer = CryptoWriter::new(server_tx, &master, false);
+            let _req_tlvs = drain_cap_req(&mut s_reader).await;
+            // 强塞客户端永远不会请求的高位 bit → 子集违规。
+            let bad_agreed = cap::CAP_TLS_PADDING | (1 << 31);
+            let ack = cap::encode_cap_ack(bad_agreed, &[]).unwrap();
+            s_writer.send_data(&ack).await.unwrap();
+        });
+
+        let err = negotiate_cap(&mut reader, &mut writer)
+            .await
+            .expect_err("agreed 非子集必须 fail-closed");
+        assert!(
+            err.to_string().contains("not a subset"),
+            "错误应指向子集违规: {err}"
+        );
+        server.await.unwrap();
+    }
+
+    /// [B1] negotiate_cap 正常路径: ACK 同意 TLS_PADDING + IDLE_HINT 并回传生效 reap 120s
+    /// → max_age = client_max_age_from_reap(120) ∈ [90, 109] (严格小于 120)。
+    #[tokio::test]
+    async fn cap_negotiation_idle_hint_updates_max_age() {
+        use crate::crypto::cap;
+        let master = [36u8; 32];
+        let (client_tx, server_rx) = duplex(64 * 1024);
+        let (server_tx, client_rx) = duplex(64 * 1024);
+        let mut writer = CryptoWriter::new(client_tx, &master, true);
+        let mut reader = CryptoReader::new(client_rx, &master, true);
+
+        let server = tokio::spawn(async move {
+            let mut s_reader = CryptoReader::new(server_rx, &master, false);
+            let mut s_writer = CryptoWriter::new(server_tx, &master, false);
+            let _req_tlvs = drain_cap_req(&mut s_reader).await;
+            let ack = cap::encode_cap_ack(
+                cap::CAP_TLS_PADDING | cap::CAP_IDLE_HINT,
+                &[(cap::TLV_IDLE_REAP_SECS, 120u16.to_be_bytes().to_vec())],
+            )
+            .unwrap();
+            s_writer.send_data(&ack).await.unwrap();
+        });
+
+        let max_age = negotiate_cap(&mut reader, &mut writer)
+            .await
+            .expect("协商应成功");
+        let age = max_age.expect("IDLE_HINT 命中应返回 max_age");
+        assert!(
+            (90..=109).contains(&age),
+            "reap=120 → max_age ∈ [90,109], 实际 {age}"
+        );
+        assert!(age < 120, "max_age 必须严格小于生效 reap");
+        server.await.unwrap();
     }
 }

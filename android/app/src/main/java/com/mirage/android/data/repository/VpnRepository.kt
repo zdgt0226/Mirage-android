@@ -110,6 +110,10 @@ class VpnRepository(private val context: Context) {
                 startedActivityIds.add(System.identityHashCode(activity))
                 isAppForeground.set(true)
                 CoreController.bind(context)
+                // 回前台: VPN 运行中时重新确保命令总线已连接 (退后台时可能已暂停)。
+                if (_vpnState.value.isRunning) {
+                    com.mirage.android.core.CommandBusClient.start()
+                }
                 telemetryWakeChannel.trySend(Unit)
             }
             override fun onActivityStopped(activity: Activity) {
@@ -118,6 +122,12 @@ class VpnRepository(private val context: Context) {
                     isAppForeground.set(false)
                     // 最后一个 Activity 不可见时解绑 (不影响前台运行的 VPN)。
                     CoreController.unbind(context)
+                    // 省电: 无可见 Activity 且监控面板未展开时暂停命令总线,
+                    // 消除后台每 1s/2s 的 UDS 唤醒; telemetryJob 的后台 5s
+                    // Binder 降级轮询不受影响, 遥测纠偏能力保留。
+                    if (!isMonitorActive.get()) {
+                        com.mirage.android.core.CommandBusClient.stop()
+                    }
                 }
             }
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
@@ -135,6 +145,10 @@ class VpnRepository(private val context: Context) {
     fun setMonitorActive(active: Boolean) {
         val prev = isMonitorActive.getAndSet(active)
         if (!prev && active) {
+            // 面板展开: VPN 运行中时确保命令总线已连接 (退后台时可能已暂停)。
+            if (_vpnState.value.isRunning) {
+                com.mirage.android.core.CommandBusClient.start()
+            }
             telemetryWakeChannel.trySend(Unit)
         }
     }
@@ -145,7 +159,8 @@ class VpnRepository(private val context: Context) {
                 syncingTimeoutJob?.cancel()
                 syncingTimeoutJob = null
                 if (running) {
-                    dnsRepo.applyDns()
+                    // applyDns 走同步 Binder (setDnsServers), 下沉 IO 避免阻塞主线程。
+                    withContext(Dispatchers.IO) { dnsRepo.applyDns() }
                     _vpnState.value = VpnState.Connected(nodeRepo.getSelectedNode())
                     startTelemetry()
                 } else {
@@ -265,8 +280,11 @@ class VpnRepository(private val context: Context) {
                 // 未绑定时才采信广播。
                 // 广播分支绝不调用 stopTelemetry()，避免外部伪造广播停掉唯一的纠偏轮询。
                 // 只有 AIDL 权威确认的停止才可以 complete stopConfirmation 与停遥测。
-                val isBound = CoreController.isBound()
-                val isRunning = if (isBound) CoreController.isRunning() else null
+                // isRunning() 是同步 Binder 调用, 可能阻塞在 :core 的 stateLock 上, 下沉 IO。
+                val (isBound, isRunning) = withContext(Dispatchers.IO) {
+                    val bound = CoreController.isBound()
+                    bound to (if (bound) CoreController.isRunning() else null)
+                }
                 val verdict = BroadcastArbiter.judge(action, isBound, isRunning)
 
                 when (verdict.targetState) {
@@ -329,6 +347,12 @@ class VpnRepository(private val context: Context) {
 
 
     fun checkCurrentState() {
+        // isRunning() 是同步 Binder 调用, 可能阻塞在 :core 的 stateLock 上 (如停止流程
+        // 进行中): 整个查询与状态纠正下沉 IO, 主线程绝不因 CoreService 卡死。
+        scope.launch(Dispatchers.IO) { checkCurrentStateOnIo() }
+    }
+
+    private fun checkCurrentStateOnIo() {
         // 未绑定时不要改状态。
         //
         // 绑定改为跟随 Activity 可见性后, 每次回前台都有一段 bindService 到
@@ -444,6 +468,12 @@ class VpnRepository(private val context: Context) {
     }
 
     fun stopVpn() {
+        // 停止裁决依赖同步 Binder 查询 (isRunning), 停止指令本身也是 Binder 调用,
+        // 都可能阻塞在 :core 的 stateLock 上: 整体下沉 IO, 主线程绝不因 CoreService 卡死。
+        scope.launch(Dispatchers.IO) { stopVpnOnIo() }
+    }
+
+    private fun stopVpnOnIo() {
         // 停止后推送不再有意义, 且 :core 实例跨停止/启动存活, 迟到的推送会污染
         // 下一次连接的 serviceConfig。
         pushNodesJob?.cancel()
@@ -472,8 +502,11 @@ class VpnRepository(private val context: Context) {
             // 立即停止遥测采集，避免在内核拆除中途发起高频 Binder/IPC 造成异常或错误读数
             stopTelemetry()
 
-            runCatching { CoreController.clearDnsCache() }
-            val sent = runCatching { CoreController.stop(context, currentSeq) }.getOrDefault(false)
+            // Binder 调用 (clearDnsCache / stop) 可能阻塞, 在 IO 线程执行。
+            val sent = withContext(Dispatchers.IO) {
+                runCatching { CoreController.clearDnsCache() }
+                runCatching { CoreController.stop(context, currentSeq) }.getOrDefault(false)
+            }
             android.util.Log.d("VpnRepository", "stopVpn: 指令已送出 sent=$sent, seq=$currentSeq")
 
             // 等待服务侧确认 (ICoreCallback.onStateChanged(false) 或 ACTION_VPN_STOPPED)
@@ -487,7 +520,9 @@ class VpnRepository(private val context: Context) {
                 _connections.value = emptyList()
             } else {
                 android.util.Log.w("VpnRepository", "stopVpn: 等待停止确认超时 (${STOP_TIMEOUT_MS}ms)，核验状态")
-                val stillRunning = if (CoreController.isBound()) CoreController.isRunning() else false
+                val stillRunning = withContext(Dispatchers.IO) {
+                    if (CoreController.isBound()) CoreController.isRunning() else false
+                }
                 if (stillRunning) {
                     android.util.Log.e("VpnRepository", "stopVpn: 超时后内核仍在运行，置为 Error")
                     _vpnState.value = VpnState.Error(context.getString(R.string.vpn_stop_timeout))

@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.Process
 import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
@@ -400,6 +401,13 @@ class CoreService : VpnService() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     /**
+     * 物理网切换去抖 (700ms) 的挂起任务。临界能力翻转 (如 Wi-Fi VALIDATED 抖动)
+     * 时延迟复核再切, 防止来回切换造成无效冲池与 DNS 缓存清理。
+     * 在 [cancelPeriodicJobs] (含 [cancelAllJobs]) 中取消。
+     */
+    private var networkSwitchDebounceJob: Job? = null
+
+    /**
      * 第二个网络回调, 按 `NetworkRequest`(INTERNET + NOT_VPN) 注册。
      *
      * **为什么不能只有 `registerDefaultNetworkCallback`**: 它只跟踪「默认网络」这一条的
@@ -430,6 +438,14 @@ class CoreService : VpnService() {
     private var netOrderSeq = 0L
     private var screenReceiver: BroadcastReceiver? = null
     private var screenJob: Job? = null
+
+    /**
+     * 屏幕当前是否点亮。启动时从 PowerManager.isInteractive 初始化 (服务可能
+     * 在息屏时被系统拉起), 之后由 screenReceiver 的亮灭广播维护。
+     * 息屏时 notifJob 跳过 JNI 采样与通知重绘, 重启建池容量压低。
+     */
+    @Volatile
+    private var isScreenOn = true
     @Volatile
     var currentPhysicalNetwork: Network? = null
     private var lastRecordedUp = -1L
@@ -477,14 +493,44 @@ class CoreService : VpnService() {
      * 选优规则统一收敛在 [PhysicalNetworkSelector]:
      * VALIDATED 且非认证门户绝对优先, 其次 ETHERNET > WIFI > CELLULAR > OTHER,
      * 再次非计费优先, 最后当前网络优先与更新到达优先 (防抖粘性)。
+     *
+     * 物理网切换带 700ms 去抖: 当 best 与当前物理网不同 (如临界 Wi-Fi 能力翻转)
+     * 时挂起延迟任务, 到期复核 best 仍不同才切换, 防止来回翻转造成无效冲池与
+     * DNS 缓存清理; 期间回到原物理网则直接取消挂起任务 (0 次无效切换)。
+     * 三类情况立即切换、不去抖: 首次绑定 (currentPhysicalNetwork == null)、
+     * 全网不可达 (best == null)、[immediate] = true (onLost 失去活跃物理网后的回落)。
      */
-    private fun reselectPhysicalNetwork(cm: ConnectivityManager?): Network? {
+    private fun reselectPhysicalNetwork(cm: ConnectivityManager?, immediate: Boolean = false): Network? {
         val candidates = physicalNetworkCaps.mapNotNull { (net, snap) ->
             PhysicalNetworkSelector.candidateOf(net, snap.first, snap.second)
         }
         val best = PhysicalNetworkSelector.pickBest(candidates, currentPhysicalNetwork?.networkHandle)
         val bestNet = best?.let { b -> physicalNetworkCaps.keys.find { it.networkHandle == b.handle } }
-        switchTo(bestNet)
+        if (immediate || currentPhysicalNetwork == null || best == null || bestNet == currentPhysicalNetwork) {
+            // 立即路径: 取消任何挂起的去抖任务后同步切换 (bestNet 等于当前网时 switchTo 内部为 no-op)。
+            networkSwitchDebounceJob?.cancel()
+            networkSwitchDebounceJob = null
+            switchTo(bestNet)
+            return bestNet
+        }
+        // 去抖路径: 700ms 后复核再切。
+        networkSwitchDebounceJob?.cancel()
+        networkSwitchDebounceJob = scope.launch {
+            delay(NETWORK_SWITCH_DEBOUNCE_MS)
+            if (!isActive) return@launch
+            synchronized(netLock) {
+                networkSwitchDebounceJob = null
+                // 复核: 挂起期间能力快照可能已变化, 重新选优; 若已回到当前物理网则什么都不做。
+                val recheckCandidates = physicalNetworkCaps.mapNotNull { (net, snap) ->
+                    PhysicalNetworkSelector.candidateOf(net, snap.first, snap.second)
+                }
+                val recheckBest = PhysicalNetworkSelector.pickBest(recheckCandidates, currentPhysicalNetwork?.networkHandle)
+                val recheckNet = recheckBest?.let { b -> physicalNetworkCaps.keys.find { it.networkHandle == b.handle } }
+                if (recheckNet != null && recheckNet != currentPhysicalNetwork) {
+                    switchTo(recheckNet)
+                }
+            }
+        }
         return bestNet
     }
 
@@ -572,6 +618,8 @@ class CoreService : VpnService() {
         logJob?.cancel(); logJob = null
         notifJob?.cancel(); notifJob = null
         trafficJob?.cancel(); trafficJob = null
+        // 挂起的物理网切换去抖任务一并取消, 防止原地重启/停止后迟到的切换。
+        networkSwitchDebounceJob?.cancel(); networkSwitchDebounceJob = null
     }
 
     private fun cancelAllJobs() {
@@ -600,6 +648,11 @@ class CoreService : VpnService() {
         super.onCreate()
         setActive(this)
         com.mirage.android.core.ConnectionOwnerResolver.init(this)
+        // 初始化屏幕状态: 息屏状态下启动的服务应直接走低功耗路径。
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java)
+            if (pm != null) isScreenOn = pm.isInteractive
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -874,7 +927,8 @@ class CoreService : VpnService() {
         val mtu = if (serviceConfig.mtu in 1280..1500) serviceConfig.mtu else TunConfigStore.getMtu(this)
 
         // 修复 2.1: 重连/failover 时复用已建立的 TUN 描述符，杜绝关闭重建窗口内的明文泄露
-        val fd = if (tunFd?.fileDescriptor?.valid() == true) {
+        val reusingTun = tunFd?.fileDescriptor?.valid() == true
+        val fd = if (reusingTun) {
             log("[core] 复用现有 TUN 描述符 (fd=${tunFd?.fd})，保持 VPN 接口存活")
             tunFd!!
         } else {
@@ -995,9 +1049,17 @@ class CoreService : VpnService() {
         } else {
             NodeStore.getPoolSize(this)
         }
-        log("[core] 开始启动内核 (uri=${Node.redact(uri)}, poolSize=$poolSize, mtu=$mtu)")
-        runCatching { MirageNative.stop() }
-        val rc = MirageNative.start(rawFd, uri, poolSize, mtu)
+        // 息屏时触发 (如看门狗原地重启) 的建池容量压低: 防止息屏缩容的连接池
+        // 在重启后悄悄恢复满配, 白白耗电。
+        val effectivePoolSize = if (!isScreenOn) minOf(poolSize, 4) else poolSize
+        log("[core] 开始启动内核 (uri=${Node.redact(uri)}, poolSize=$effectivePoolSize, mtu=$mtu)")
+        // 保 TUN 原地重启时不先调 MirageNative.stop(): 内核 MirageNative_start
+        // 已支持接管旧 FakeIpMapper 并安全停旧栈 (Batch A); 先 stop 再 start 会拆掉
+        // 引擎并丢失 Fake-IP 映射, 重启后已解析域名的粘性与 UDP 会话全部失效。
+        if (!reusingTun) {
+            runCatching { MirageNative.stop() }
+        }
+        val rc = MirageNative.start(rawFd, uri, effectivePoolSize, mtu)
         if (rc != 0) {
             log("[core] 内核启动失败 rc=$rc")
             runCatching { fd.close() }
@@ -1031,6 +1093,7 @@ class CoreService : VpnService() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     when (intent?.action) {
                         Intent.ACTION_SCREEN_OFF -> {
+                            isScreenOn = false
                             screenOffAtMs = android.os.SystemClock.elapsedRealtime()
                             screenJob?.cancel()
                             screenJob = scope.launch {
@@ -1046,6 +1109,7 @@ class CoreService : VpnService() {
                             }
                         }
                         Intent.ACTION_SCREEN_ON -> {
+                            isScreenOn = true
                             screenJob?.cancel()
                             screenJob = null
                             val offElapsedMs = if (screenOffAtMs > 0L) {
@@ -1105,7 +1169,8 @@ class CoreService : VpnService() {
                             if (physicalNetworkCaps.remove(network) != null) {
                                 // 不直接置 null: 可能还有别的物理网在线 (关 Wi-Fi 落到蜂窝),
                                 // 统一交 reselectPhysicalNetwork 平滑回落。
-                                reselectPhysicalNetwork(cm)
+                                // onLost 说明活跃物理网可能刚消失, 立即回落、不去抖。
+                                reselectPhysicalNetwork(cm, immediate = true)
                             }
                         }
                     }
@@ -1156,8 +1221,8 @@ class CoreService : VpnService() {
                         synchronized(netLock) {
                             physicalNetworkCaps.remove(network)
                             // Wi-Fi 断开时立即平滑回落到存活的蜂窝网;
-                            // 一条都不剩才是真正的全网不可达。
-                            reselectPhysicalNetwork(cm)
+                            // 一条都不剩才是真正的全网不可达。onLost 即时回落, 不去抖。
+                            reselectPhysicalNetwork(cm, immediate = true)
                         }
                     }
                 }
@@ -1179,22 +1244,39 @@ class CoreService : VpnService() {
 
         // 文件日志与画像字典: 降低落盘频次至 60 秒 (大幅减少 Flash 闪存 I/O 与 CPU 唤醒，允许 SoC 深度休眠)
         logJob = scope.launch {
+            var lastLogGen = LogStore.generation()
+            var profileRound = 0
             while (isActive) {
                 delay(60000)
-                runCatching {
-                    val logs = (LogStore.all() + MirageNative.recentLogs().toList()).joinToString("\n")
-                    java.io.File(filesDir, "core.log").writeText(logs.takeLast(30000))
+                // 仅当有新日志 (版本号变化) 才重写 core.log, 无变化跳过;
+                // stopInternal 退出时仍由 flushLogsAndStats 照常落盘, 不丢日志。
+                if (LogStore.generation() != lastLogGen) {
+                    lastLogGen = LogStore.generation()
+                    runCatching {
+                        val logs = (LogStore.all() + MirageNative.recentLogs().toList()).joinToString("\n")
+                        java.io.File(filesDir, "core.log").writeText(logs.takeLast(30000))
+                    }
                 }
-                runCatching {
-                    val profileFile = java.io.File(filesDir, "traffic_profiles.json").absolutePath
-                    MirageNative.saveTrafficProfiles(profileFile)
+                // 流量画像字典变化缓慢, 每 5 轮 (~5 分钟) 保存一次。
+                profileRound++
+                if (profileRound >= 5) {
+                    profileRound = 0
+                    runCatching {
+                        val profileFile = java.io.File(filesDir, "traffic_profiles.json").absolutePath
+                        MirageNative.saveTrafficProfiles(profileFile)
+                    }
                 }
             }
         }
-        // 通知栏流量 (节流刷新，无变化不重绘)
+        // 通知栏流量 (节流刷新，无变化不重绘; 息屏时整体跳过采样与重绘)
         notifJob = scope.launch {
             var lastKey = ""
             while (isActive) {
+                if (!isScreenOn) {
+                    // 息屏节能: 跳过 getStats() JNI 采样与通知重绘, 轮询降至 15s。
+                    delay(15_000)
+                    continue
+                }
                 runCatching {
                     val st = MirageNative.getStats()
                     if (st.size >= 7) {
@@ -1848,6 +1930,9 @@ class CoreService : VpnService() {
 
         /** startInternal: 停止流程进行中，本次启动请求被拒绝。 */
         const val RC_REJECTED_WHILE_STOPPING = -6
+
+        /** 物理网切换去抖窗口 (毫秒): 能力翻转延迟复核再切, 防止无效冲池。 */
+        private const val NETWORK_SWITCH_DEBOUNCE_MS = 700L
 
         internal fun outboundModeShortRes(mode: Int): Int = when (mode) {
             1 -> R.string.mode_short_global

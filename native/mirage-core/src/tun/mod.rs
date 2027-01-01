@@ -74,6 +74,11 @@ const DEAD_SOCKET_GRACE: Duration = Duration::from_secs(2);
 const CLOSING_ORPHAN_TTL: Duration = Duration::from_secs(15);
 /// 泵的定时 tick (驱动 smoltcp 计时器: 重传/窗口/超时)。
 const PUMP_TICK: Duration = Duration::from_millis(25);
+/// [C2] 泵空闲 tick: 无任何 smoltcp socket (无活跃/待回收连接) 时,
+/// 定时 tick 从 25ms 拉长到 500ms 且跳过 `poll_smoltcp()`,
+/// 降低息屏/全空闲期的无谓唤醒 (原固定 25ms = 每秒 40 次);
+/// 新包到达 (rx 批) 或 socket 出现即恢复 [`PUMP_TICK`]。
+const PUMP_IDLE_TICK: Duration = Duration::from_millis(500);
 /// DNS 查询并发处理上限: route_rx_packet 用信号量限制 spawn 数量,
 /// 防止 DNS 风暴下任务无限膨胀 (超限的查询直接丢弃, 由上层重试兜底)。
 const MAX_CONCURRENT_DNS: usize = 64;
@@ -459,6 +464,14 @@ impl TunStack {
         Ok(stack)
     }
 
+    /// [C2] 是否存在任何 smoltcp socket (含待回收的 Closed/TimeWait 残骸)。
+    /// 泵自适应 tick 用它决定跳过 `poll_smoltcp()` 并拉长 tick 到 500ms。
+    fn has_sockets(&self) -> bool {
+        let g = lock_inner(&self.inner);
+        let has = g.sockets.iter().next().is_some();
+        has
+    }
+
     /// 立即移除并清理指定 smoltcp socket 及其全部管理表条目 (例如并发限流拒绝时, 防 socket 泄漏)。
     pub(crate) fn abort_and_remove_handle(&self, handle: SocketHandle) {
         let mut g = lock_inner(&self.inner);
@@ -582,6 +595,17 @@ fn write_raw_or_enqueue<F>(
     }
 }
 
+/// [C2] 泵自适应 tick 判定 (纯函数, 便于单测):
+/// 有 socket 时维持 25ms 驱动 smoltcp 计时器 (重传/零窗口探测/TIME-WAIT);
+/// socket 全空时拉长到 500ms (tick 分支相应跳过 `poll_smoltcp()`)。
+fn pump_tick_interval(has_sockets: bool) -> Duration {
+    if has_sockets {
+        PUMP_TICK
+    } else {
+        PUMP_IDLE_TICK
+    }
+}
+
 /// 泵: rx 包 / 原始出站包 / 定时 tick / 外部唤醒 → 批处理合并 + pre-scan + 单次 poll →
 /// collect tx 后经事件驱动背压写回 TUN fd。
 async fn pump(
@@ -590,8 +614,9 @@ async fn pump(
     mut raw_rx: tokio::sync::mpsc::Receiver<PooledBuf>,
     async_tx_fd: tokio::io::unix::AsyncFd<OwnedFd>,
 ) {
-    let mut tick = tokio::time::interval(PUMP_TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // [C2] 自适应 tick: 以可重挂的 sleep 取代固定 interval ——
+    // socket 全空时拉长到 500ms 且跳过 poll; 新包到达 (rx 批) 即恢复 25ms。
+    let mut tick_dur = PUMP_TICK;
     // 僵尸 socket 回收与数据面 tick 解耦: 低频每秒一次即可, 不占每批 RX 的锁开销。
     let mut sweep_tick = tokio::time::interval(Duration::from_secs(1));
     sweep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -643,6 +668,9 @@ async fn pump(
                         }
                         stack.collect_tx(&mut pending_tx);
                         flush_tx(tx_fd, &mut pending_tx);
+                        // [C2] 新包到达: 立即恢复 25ms 正常 tick (新 socket 建立后
+                        // smoltcp 计时器需被及时驱动; socket 仍全空时 tick 分支会自动再拉长)。
+                        tick_dur = PUMP_TICK;
                     }
                     None => break, // 读线程退出 (fd 关闭)
                 }
@@ -675,10 +703,16 @@ async fn pump(
                 // 遇 EAGAIN 由下方 async_tx_fd.writable() 分支续写 (事件驱动背压)。
                 flush_tx(tx_fd, &mut pending_tx);
             }
-            _ = tick.tick() => {
-                // 定时 tick 必须驱动 iface.poll (重传/零窗口探测/TIME-WAIT 等 smoltcp
-                // 计时器全靠它), 再收集并刷出 tx 包。
-                stack.poll_smoltcp();
+            _ = tokio::time::sleep(tick_dur) => {
+                // [C2] 自适应 tick: 无任何 socket 时跳过 poll_smoltcp() 并把下一拍
+                // 拉长到 500ms; 有 socket 时维持 25ms 驱动 smoltcp 计时器
+                // (重传/零窗口探测/TIME-WAIT 等全靠它), 再收集并刷出 tx 包。
+                // 新包到达 (rx 分支) 会立即恢复 25ms 正常 tick。
+                let has_sockets = stack.has_sockets();
+                tick_dur = pump_tick_interval(has_sockets);
+                if has_sockets {
+                    stack.poll_smoltcp();
+                }
                 stack.collect_tx(&mut pending_tx);
                 flush_tx(tx_fd, &mut pending_tx);
             }
@@ -1384,6 +1418,18 @@ mod tests {
             "达到硬上限必须拒绝新建"
         );
         assert!(!prescan_socket_capacity_allows(MAX_TCP_SOCKETS + 1));
+    }
+
+    /// [C2] 泵自适应 tick 纯函数: 有 socket → 25ms; socket 全空 → 500ms。
+    #[test]
+    fn test_pump_tick_interval_adapts_to_socket_presence() {
+        assert_eq!(pump_tick_interval(true), PUMP_TICK);
+        assert_eq!(pump_tick_interval(false), PUMP_IDLE_TICK);
+        assert!(
+            PUMP_IDLE_TICK > PUMP_TICK,
+            "空闲 tick 必须长于正常 tick 才能降低唤醒频率"
+        );
+        assert_eq!(PUMP_IDLE_TICK, Duration::from_millis(500));
     }
 
     /// 构造一个带合法 TCP 校验和的 IPv6 TCP SYN 包 (仅测试用)。

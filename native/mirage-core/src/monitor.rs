@@ -56,6 +56,44 @@ pub fn tunnel_conn_count() -> usize {
     }
 }
 
+/// [`active_tunnel_conn_count`] 的纯函数内核 (测试可注入连接表与当前时刻, 排除并发干扰)。
+fn active_tunnel_conn_count_in(
+    map: &std::collections::HashMap<u64, LiveConnection>,
+    recent_window_secs: u64,
+    now: u64,
+) -> usize {
+    map.values()
+        .filter(|c| {
+            is_tunnel_outbound(&c.outbound)
+                && now.saturating_sub(c.last_active_sec) <= recent_window_secs
+        })
+        .count()
+}
+
+/// 最近窗口内**活跃**的隧道连接数 ([A1] 切网稳定): 只统计
+/// [`is_tunnel_outbound`] 且最后一次 TUN 层实际收发 (见 [`mark_conn_active`])
+/// 距当前不超过 `recent_window_secs` 秒的连接。后台空闲超窗的 IM 长连接
+/// 不再计入「活跃卡死连接数」, 避免看门狗把「空闲但健康」误判为「半死」而重启。
+pub fn active_tunnel_conn_count(recent_window_secs: u64) -> usize {
+    let lock = ACTIVE_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    match lock.as_ref() {
+        Some(map) => active_tunnel_conn_count_in(map, recent_window_secs, unix_now_secs()),
+        None => 0,
+    }
+}
+
+/// 刷新指定连接的「最后活跃」时间戳 ([A1]): TUN 转发循环在实际读写到数据时调用。
+/// 连接不存在 (已关闭/会话重置) 时静默忽略。
+pub fn mark_conn_active(id: u64) {
+    let now = unix_now_secs();
+    let mut lock = ACTIVE_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = lock.as_mut() {
+        if let Some(c) = map.get_mut(&id) {
+            c.last_active_sec = now;
+        }
+    }
+}
+
 /// 出站标签是否属于隧道路径 (卡死检测只统计代理隧道)。
 /// 回归 [CORE-01]: 原 `contains("代理")` 永远匹配不到调用方写入的 `"PROXY"`,
 /// 卡死判定的「活跃隧道连接数」恒为 0; 改为精确匹配 `"PROXY"`,
@@ -328,6 +366,9 @@ pub struct LiveConnection {
     pub up_bytes: Arc<AtomicU64>,
     pub down_bytes: Arc<AtomicU64>,
     pub start_time: u64,
+    /// 最后一次 TUN 层实际读写到数据的时刻 (unix secs, 建连时初始化为当前时刻)。
+    /// [A1] 看门狗卡死判定据此剔除空闲超窗的 IM 长连接, 见 [`active_tunnel_conn_count`]。
+    pub last_active_sec: u64,
     pub abort: Arc<tokio::sync::Notify>,
     pub source_app: Option<String>,
 }
@@ -386,6 +427,8 @@ pub fn record_conn_start_with_app(
         up_bytes: up_bytes.clone(),
         down_bytes: down_bytes.clone(),
         start_time,
+        // [A1] 建连即视为一次活跃: 初始化为当前时刻 (start_time 即 unix_now_secs)。
+        last_active_sec: start_time,
         abort: abort.clone(),
         source_app: source_app.clone(),
     };
@@ -743,6 +786,7 @@ mod tests {
                     up_bytes: Arc::new(AtomicU64::new(0)),
                     down_bytes: Arc::new(AtomicU64::new(0)),
                     start_time: 0,
+                    last_active_sec: 0,
                     abort: Arc::new(tokio::sync::Notify::new()),
                     source_app: None,
                 },
@@ -758,6 +802,110 @@ mod tests {
             map.remove(&id);
         }
         assert_eq!(count_tunnel(map), before, "清理后计数应复原");
+    }
+
+    /// 回归 [A1]: 活跃窗口语义纯函数测试 —— 空闲超窗 (> 90s) 的 IM 长连接不计入
+    /// 活跃隧道连接数, 联合 `tunnel_stalled` 不触发看门狗; 近期有上行活跃
+    /// (计入窗口) 但下行 AEAD 静默超阈值时仍准确判为半死。
+    /// 全程使用本地连接表 + 注入时刻, 不受并发测试干扰。
+    #[test]
+    fn active_tunnel_conn_window_idle_vs_active() {
+        let now = unix_now_secs();
+        let mut map = std::collections::HashMap::new();
+        let mk = |id: u64, outbound: &str, last_active: u64| LiveConnection {
+            id,
+            protocol: "TCP".to_string(),
+            target: "im.example.com:443".to_string(),
+            outbound: outbound.to_string(),
+            up_bytes: Arc::new(AtomicU64::new(0)),
+            down_bytes: Arc::new(AtomicU64::new(0)),
+            start_time: now.saturating_sub(600),
+            last_active_sec: last_active,
+            abort: Arc::new(tokio::sync::Notify::new()),
+            source_app: None,
+        };
+
+        // 场景①: IM 长连接后台空闲 120s (> 90s 窗口), 下行 AEAD 已静默 45s。
+        map.insert(1, mk(1, "PROXY", now.saturating_sub(120)));
+        assert_eq!(
+            active_tunnel_conn_count_in(&map, 90, now),
+            0,
+            "空闲超窗连接不得计入活跃数"
+        );
+        // → 活跃连接数 0: 即使下行静默 45s 也不判卡死 (不再误触发看门狗重启)。
+        assert!(
+            !crate::engine::tunnel_stalled(
+                active_tunnel_conn_count_in(&map, 90, now),
+                Some(45),
+                crate::engine::TUNNEL_STALL_SEC
+            ),
+            "空闲超窗 IM 连接不得判为隧道卡死"
+        );
+
+        // 边界: 恰好空闲 90s (== 窗口) 仍计入 (<= 窗口语义)。
+        map.insert(2, mk(2, "PROXY", now.saturating_sub(90)));
+        assert_eq!(active_tunnel_conn_count_in(&map, 90, now), 1);
+        map.remove(&2);
+
+        // 场景②: 10s 前有上行实际发包 (计入活跃), 但下行 AEAD 已静默 35s (>= 30s 阈值)。
+        map.insert(3, mk(3, "PROXY", now.saturating_sub(10)));
+        assert_eq!(active_tunnel_conn_count_in(&map, 90, now), 1);
+        // → 连接存在 + 下行 AEAD 静默超阈值: 半死判定必须成立。
+        assert!(
+            crate::engine::tunnel_stalled(
+                active_tunnel_conn_count_in(&map, 90, now),
+                Some(35),
+                crate::engine::TUNNEL_STALL_SEC
+            ),
+            "近期活跃但下行静默超阈值仍须判为卡死"
+        );
+
+        // 直连连接即使窗口内活跃也不计入隧道路径。
+        map.insert(4, mk(4, "DIRECT", now));
+        assert_eq!(
+            active_tunnel_conn_count_in(&map, 90, now),
+            1,
+            "DIRECT 不得计入活跃隧道连接数"
+        );
+    }
+
+    /// 回归 [A1]: `mark_conn_active` 必须把指定连接的 `last_active_sec` 刷新到当前时刻
+    /// (TUN 转发循环实际读写到数据时调用)。同进程其他测试可能经
+    /// `Engine::new` → `reset_session` 并发清空连接表, 采用「消失即重试」排除误伤
+    /// (与 `new_for_probe_does_not_reset_monitor_session` 同法)。
+    #[test]
+    fn mark_conn_active_updates_last_active() {
+        for _ in 0..10 {
+            let (cid, _, _, _) = record_conn_start(
+                "TCP",
+                "push.example.com:443",
+                "198.51.100.2",
+                "Rule",
+                "PROXY",
+            );
+            {
+                let mut guard = ACTIVE_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(map) = guard.as_mut() {
+                    if let Some(c) = map.get_mut(&cid) {
+                        c.last_active_sec = 1; // 模拟长期空闲
+                    }
+                }
+            }
+            mark_conn_active(cid);
+            let updated = {
+                let guard = ACTIVE_CONNECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .and_then(|m| m.get(&cid))
+                    .is_some_and(|c| c.last_active_sec > 1)
+            };
+            record_conn_close_with_duration(cid, 0, 0, "TestClosed", 0);
+            if updated {
+                return;
+            }
+            // 连接被并发 reset_session 清掉 (未经过本函数刷新) → 重试。
+        }
+        panic!("mark_conn_active 未能刷新最后活跃时间戳 (连接持续被并发清空)");
     }
 
     /// 回归 [CORE-01]: 出站标签谓词本身的行为 (精确匹配 "PROXY" + 兼容历史 "代理")。
